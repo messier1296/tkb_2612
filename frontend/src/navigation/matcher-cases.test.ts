@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
+import { createAlerts, type AlertNotification } from "./alerts";
 import { NavigationMatcher, type MatchResult } from "./matcher";
 import { NavigationSimulator } from "./simulator";
 import { localPosition, testRoute, MatchingAudit } from "./test-utils";
@@ -75,10 +76,32 @@ function run(id: string, jitter: boolean, seed: number, multiplier: 1 | 2 | 4 | 
     }
   });
   const matcher = new NavigationMatcher(route.geometry, route.navigation!, sim.clock);
-  const results: { t: number; value: MatchResult; trueP: number; }[] = [];
+  const alerts = createAlerts("car", route.navigation!.sections);
+  const notifications: { t: number; sectionIds: string[] }[] = [];
+  const notifiedSectionIds: string[] = [];
+  const results: { t: number; value: MatchResult; trueP: number; alertSectionIds: string[] | null }[] = [];
   const onFix = (fix: PositionFix) => {
     const value = matcher.update(fix); const t = fix.timestamp / 1000;
-    results.push({ t, value, trueP });
+    let notification: AlertNotification | null = null;
+    if (value.accepted) {
+      const progressing = value.status === "tracking" && value.updated && value.p !== null;
+      const alert = alerts.update({
+        timestampMs: value.accepted.timestamp,
+        progressM: value.p,
+        progressing,
+      });
+      notification = alert.notification;
+    } else if (value.status !== "tracking") {
+      alerts.suspend();
+    }
+    if (notification) {
+      expect(value.status).toBe("tracking");
+      expect(value.updated).toBe(true);
+      expect(value.p).not.toBeNull();
+      notifications.push({ t, sectionIds: notification.sectionIds });
+      notifiedSectionIds.push(...notification.sectionIds);
+    }
+    results.push({ t, value, trueP, alertSectionIds: notification?.sectionIds ?? null });
     if (value.p !== null && value.updated) expect(Math.abs(value.p - trueP), `${id} seed=${seed} jitter=${jitter} t=${t} p=${value.p} true=${trueP}`).toBeLessThanOrEqual(Math.max(20, 2 * fix.accuracy) + 1e-6);
     sim.report(value.status);
   };
@@ -87,20 +110,21 @@ function run(id: string, jitter: boolean, seed: number, multiplier: 1 | 2 | 4 | 
   const end = id === "M4" ? 70 : id === "M5" ? 60 : id === "M10" ? 214 : id === "M8" ? 65 : unresolved ? duration + 16 : duration + 14;
   for (let t = 1; t <= end; t++) {
     if (id.startsWith("M11") && t === 21) {
-      sim.pause(); matcher.pause(); const before = sim.clock.now(); real += 3000; sim.pump(real);
+      sim.pause(); matcher.pause(); alerts.suspend(); const before = sim.clock.now(); real += 3000; sim.pump(real);
       expect(sim.clock.now()).toBe(before); expect(matcher.poll().status).toBe("paused");
       sim.resume(real); matcher.resume();
     }
     real += 1000 / multiplier; sim.pump(real);
     if (id === "M10" && t > 15 && t < 100) {
       const absent = matcher.poll(); expect(absent.p).toBeNull(); expect(absent.updated).toBe(false);
+      if (absent.status !== "tracking") alerts.suspend();
     }
   }
   const confirms = results.filter(r => r.value.p !== null && r.value.updated);
   const arrivals = results.filter(r => r.value.status === "arrived");
   const at = (t: number) => results.find(r => r.t === t)!;
   if (unresolved) {
-    expect(confirms).toHaveLength(0); expect(arrivals).toHaveLength(0);
+    expect(confirms).toHaveLength(0); expect(arrivals).toHaveLength(0); expect(notifications).toHaveLength(0);
     expect(sim.state).toBe("stopped"); expect(sim.stopReason).toBe("照合保留");
     expect(sim.clock.now()).toBe((late ? duration + 15 : 60) * 1000);
     if (late) {
@@ -108,9 +132,11 @@ function run(id: string, jitter: boolean, seed: number, multiplier: 1 | 2 | 4 | 
       for (let i = 1; i <= 15; i++) { real += 1000 / multiplier; sim.pump(real); }
       expect(sim.state).toBe("stopped"); expect(sim.clock.now() - before).toBe(15000);
       expect(results.every(r => r.value.p === null)).toBe(true);
+      expect(notifications).toHaveLength(0);
     }
   } else if (id === "M8") {
-    expect(confirms).toHaveLength(0); expect(arrivals).toHaveLength(0); expect(results.every(r => r.value.status === "poor-accuracy")).toBe(true);
+    expect(confirms).toHaveLength(0); expect(arrivals).toHaveLength(0); expect(notifications).toHaveLength(0);
+    expect(results.every(r => r.value.status === "poor-accuracy")).toBe(true);
     expect(sim.state).toBe("stopped"); expect(sim.stopReason).toBe("精度不足"); expect(sim.clock.now()).toBe(65000);
   } else if (id === "M4" || id === "M5") {
     expect(arrivals).toHaveLength(0); expect(confirms[0].t).toBeGreaterThanOrEqual(C); expect(confirms[0].t).toBeLessThanOrEqual(C + 5);
@@ -142,13 +168,17 @@ function run(id: string, jitter: boolean, seed: number, multiplier: 1 | 2 | 4 | 
     expectCaseHoldLimit(id, results.filter(r => r.t <= 20), confirms[0].t);
     expectCaseHoldLimit(id, results, confirms.find(r => r.t >= 21)!.t);
   } else expectCaseHoldLimit(id, results, id === "M10" ? confirms.find(r => r.t >= 100)!.t : confirms[0]?.t ?? 0);
+  expect(new Set(notifiedSectionIds).size).toBe(notifiedSectionIds.length);
+  if (id === "M10" || id.startsWith("M11")) {
+    expect(notifiedSectionIds).toEqual([route.navigation!.sections[0].id]);
+  }
   expect(network).not.toHaveBeenCalled();
   network.mockRestore();
   const reconfirmation = id === "M5" ? confirms.find(r => r.t > 25 && r.value.p! < 240)?.t
     : id === "M10" ? confirms.find(r => r.t >= 100)?.t
     : id.startsWith("M11") ? confirms.find(r => r.t >= 21)?.t : undefined;
   audit.record(`${id} ${jitter ? "ON" : "OFF"}`, results, reconfirmation);
-  return results.map(r => ({ t: r.t, value: r.value }));
+  return results.map(r => ({ t: r.t, value: r.value, alertSectionIds: r.alertSectionIds }));
 }
 
 describe("受け入れ検査そのものの回帰（再レビュー4）", () => {

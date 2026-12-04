@@ -62,14 +62,22 @@ jobs:
           # 原本 accident/（約420MB）はCIで使わない
           sparse-checkout: |
             backend
+            deploy
             docs
             frontend
+            scripts
+            Dockerfile
+            .dockerignore
+            .gitignore
+            .github
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: python3 -m pip install PyYAML
       - name: openapi.yamlの応答例とfixtureの一致
         run: python3 -B backend/scripts/extract_route_examples.py --check
+      - name: 横断契約・OpenAPI・配備・セキュリティ不変条件の検査
+        run: python3 -B scripts/check_invariants.py
 
   frontend:
     name: frontend (C0-b, C0-c)

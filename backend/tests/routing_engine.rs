@@ -27,6 +27,7 @@ use accident_route_backend::domain::routing::risk::{
     CELL_COUNT, CoefRecord, EDGE_K_NO_RISK, RiskModel, RiskParams, TABLE_LEN, WeatherMultiplier,
     table_index,
 };
+use accident_route_backend::domain::routing::search::SearchParams;
 use accident_route_backend::domain::routing::search::alt::Landmarks;
 use accident_route_backend::domain::routing::snap::point_on_edge;
 use accident_route_backend::domain::routing::topology::{ClusterRecord, SidewalkParent, Topology};
@@ -1457,4 +1458,193 @@ fn risk_note_has_the_new_sentences_in_order() {
     let weather_sentence = note.find("雨・霧・雪を指定した場合").expect("天候の文");
     let tail = note.find("交通量や通行回数").expect("末尾の文");
     assert!(weather_sentence < tail);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 中間案の選定・除外と劣化探索
+// ---------------------------------------------------------------------------------------------
+
+struct ThreeRouteGraph {
+    builder: GraphBuilder,
+    graph: Graph,
+    origin: NodeId,
+    dest: NodeId,
+    fast_edges: [EdgeId; 2],
+    mid_edges: [EdgeId; 2],
+}
+
+/// 最短（4分）・中間（7分）・最安全（11分）の3経路を持つ合成グラフ。
+/// 許容10分のとき、本体探索（上限14分）には全3経路が入り、中間案探索（上限9分）には
+/// 最短と中間だけが入る。最安全と中間の差は4分（>= 60秒）で C4 も満たす。
+fn three_route_graph() -> ThreeRouteGraph {
+    let mut builder = GraphBuilder::new();
+    let a = node_offset(&mut builder, 0.0, 0.0);
+    let b_fast = node_offset(&mut builder, 750.0, 0.0);
+    let b_mid = node_offset(&mut builder, 750.0, 300.0);
+    let b_safe = node_offset(&mut builder, 750.0, -300.0);
+    let d = node_offset(&mut builder, 1_500.0, 0.0);
+    let fast1 = builder.add_edge(EdgeSpec::new(a, b_fast).length_dm(10_000));
+    let fast2 = builder.add_edge(EdgeSpec::new(b_fast, d).length_dm(10_000));
+    let mid1 = builder.add_edge(EdgeSpec::new(a, b_mid).length_dm(17_500));
+    let mid2 = builder.add_edge(EdgeSpec::new(b_mid, d).length_dm(17_500));
+    builder.add_edge(EdgeSpec::new(a, b_safe).length_dm(27_500));
+    builder.add_edge(EdgeSpec::new(b_safe, d).length_dm(27_500));
+    let graph = builder.build();
+    ThreeRouteGraph {
+        builder,
+        graph,
+        origin: a,
+        dest: d,
+        fast_edges: [fast1, fast2],
+        mid_edges: [mid1, mid2],
+    }
+}
+
+fn three_route_engine(three: &ThreeRouteGraph, mid_r_ratio: f64) -> RoutingEngine {
+    let topology = empty_topology(&three.graph);
+    let mut edge_k = vec![EDGE_K_NO_RISK; three.graph.edge_count()];
+    for edge in three.fast_edges {
+        edge_k[edge as usize] = 1;
+    }
+    for edge in three.mid_edges {
+        edge_k[edge as usize] = 2;
+    }
+    let mut risk = zero_risk(&three.graph, &topology);
+    risk.edge_k = edge_k;
+    for cell in 0..CELL_COUNT {
+        risk.k_table[table_index(Mode::Car, 1, cell)] = CoefRecord {
+            r: 1e-2,
+            s: 2.0,
+            a: 1.0,
+            rho: [0.2; 5],
+            pad: 0.0,
+        };
+        risk.k_table[table_index(Mode::Car, 2, cell)] = CoefRecord {
+            r: 1e-2 * mid_r_ratio,
+            s: 2.0,
+            a: 1.0,
+            rho: [0.2; 5],
+            pad: 0.0,
+        };
+    }
+    let specs = [Spec::edge(three.fast_edges[0], 5_000, 1.0)];
+    let snap = snapshot(&[Accident::at(35.0, 139.0).injuries(1)]);
+    engine_with_risk(&three.builder, topology, &specs, snap, risk)
+}
+
+#[test]
+fn three_route_graph_selects_middle_with_navigation_and_sandwich_ordering() {
+    let three = three_route_graph();
+    let engine = three_route_engine(&three, 0.1);
+    let q = query(
+        three.graph.node_coord(three.origin).to_latlon(),
+        three.graph.node_coord(three.dest).to_latlon(),
+        Mode::Car,
+        10.0,
+        ConditionFilter::default(),
+    );
+    let outcome = evaluate(&engine, &q).expect("3経路を評価できる");
+    check_outcome_invariants(&outcome).expect("相関制約");
+
+    let f = outcome.fastest;
+    let m = outcome.middle.expect("中間案が選ばれる");
+    let s = outcome.safest.expect("最安全案が選ばれる");
+    assert_ne!(f, m);
+    assert_ne!(m, s);
+    assert_ne!(f, s);
+
+    let fast = &outcome.candidates[f];
+    let mid = &outcome.candidates[m];
+    let safe = &outcome.candidates[s];
+    assert!(fast.navigation.is_some(), "fastestにnavigationがある");
+    assert!(mid.navigation.is_some(), "middleにnavigationがある");
+    assert!(safe.navigation.is_some(), "safestにnavigationがある");
+    assert!(
+        fast.path.duration_s < mid.path.duration_s && mid.path.duration_s < safe.path.duration_s,
+        "所要時間の順序: fast={}, mid={}, safe={}",
+        fast.path.duration_s,
+        mid.path.duration_s,
+        safe.path.duration_s
+    );
+    assert!(
+        safe.weighted_risk < mid.weighted_risk && mid.weighted_risk < fast.weighted_risk,
+        "リスクの順序: safe={}, mid={}, fast={}",
+        safe.weighted_risk,
+        mid.weighted_risk,
+        fast.weighted_risk
+    );
+}
+
+#[test]
+fn middle_candidate_rejected_by_c5_is_removed_from_candidates() {
+    let three = three_route_graph();
+    // 中間経路のリスクは最短よりわずかに低いが削減率が50%未満（C5不適合）。
+    let engine = three_route_engine(&three, 0.5);
+    let q = query(
+        three.graph.node_coord(three.origin).to_latlon(),
+        three.graph.node_coord(three.dest).to_latlon(),
+        Mode::Car,
+        10.0,
+        ConditionFilter::default(),
+    );
+    let (outcome, report) = engine
+        .evaluate_with_report(&q, &CancelToken::unbounded())
+        .expect("評価できる");
+    check_outcome_invariants(&outcome).expect("相関制約");
+
+    assert!(report.middle_status.is_some(), "中間案の探索が実行された");
+    assert_eq!(outcome.middle, None, "C5不適合のためmiddleはNone");
+    assert_eq!(
+        outcome.candidates.len(),
+        2,
+        "不採用の中間案はcandidatesから除外される"
+    );
+    let durations: Vec<f64> = outcome
+        .candidates
+        .iter()
+        .map(|c| c.path.duration_s)
+        .collect();
+    assert!(
+        durations.iter().all(|&d| (d - 420.0).abs() > 1.0),
+        "420秒の中間経路が残っていないこと: {durations:?}"
+    );
+}
+
+#[test]
+fn degraded_search_returns_ok_without_truncation_or_reduction_warnings() {
+    let (builder, shape) = grid(4, 4, 120.0);
+    let graph = builder.build();
+    let origin = graph.node_coord(shape.node(0, 0)).to_latlon();
+    let dest = graph.node_coord(shape.node(3, 3)).to_latlon();
+    let q = query(origin, dest, Mode::Car, 10.0, ConditionFilter::default());
+
+    let allowed_warnings = [
+        candidates::SINGLE_CANDIDATE_WARNING,
+        old_engine::NO_ACCIDENT_WARNING,
+    ];
+    for params in [
+        SearchParams {
+            rcsp_budget_ms: 0,
+            larac_iterations: 1,
+            ellipse_node_limit: 1,
+            rcsp_label_limit: 1,
+        },
+        SearchParams {
+            rcsp_budget_ms: 0,
+            larac_iterations: 1,
+            ellipse_node_limit: 10_000,
+            rcsp_label_limit: 1,
+        },
+    ] {
+        let engine =
+            engine(&builder, empty_topology(&graph), &[], snapshot(&[])).with_params(params);
+        let outcome = evaluate(&engine, &q).expect("劣化探索でもOkを返す");
+        check_outcome_invariants(&outcome).expect("相関制約");
+        for warning in &outcome.warnings {
+            assert!(
+                allowed_warnings.contains(&warning.as_str()),
+                "縮小・打ち切り等の劣化警告は利用者に出さない: {warning}"
+            );
+        }
+    }
 }

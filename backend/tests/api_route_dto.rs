@@ -8,8 +8,9 @@ mod common;
 use std::sync::Arc;
 
 use accident_route_backend::api::route_response::{
-    ACCIDENT_MAX_PEOPLE, MAX_NAVIGATION_BYTES, MAX_SAFE_INTEGER, MIN_SOURCE_YEAR, NAV_MAX_SECTIONS,
-    NAV_MAX_VERTICES, ROUTE_MAX_DISTANCE_M, check_detour, render_route_response,
+    ACCIDENT_MAX_PEOPLE, MAX_NAVIGATION_BYTES, MAX_SAFE_INTEGER, MIN_SOURCE_YEAR,
+    NAV_MAX_GUIDANCE_STEPS, NAV_MAX_SECTIONS, NAV_MAX_VERTICES, ROUTE_MAX_DISTANCE_M, check_detour,
+    measured_navigation_bytes, render_route_response, render_route_response_with_navigation_limit,
 };
 use accident_route_backend::contract::{
     AccidentPoint, AccidentTotals, Attribution, EvaluatedRoute, GuidanceStep, HighRiskSegment,
@@ -367,6 +368,137 @@ fn guidance_must_not_be_empty() {
     let outcome = with_guidance(&|n| n.guidance.clear());
     let message = rejection(&outcome);
     assert!(message.contains("guidance"), "{message}");
+}
+
+#[test]
+fn guidance_step_count_boundary_14999_accepted_and_15000_rejected() {
+    let make = |count: usize| {
+        with_guidance(&|n| {
+            let step_m = n.length_m / count as f64;
+            let mut steps = Vec::with_capacity(count);
+            for i in 0..count - 1 {
+                steps.push(GuidanceStep {
+                    maneuver: Maneuver::Left,
+                    at_m: i as f64 * step_m,
+                });
+            }
+            steps.push(GuidanceStep {
+                maneuver: Maneuver::Arrive,
+                at_m: n.length_m,
+            });
+            n.guidance = steps;
+        })
+    };
+
+    let at_cap = make(NAV_MAX_GUIDANCE_STEPS);
+    assert_eq!(
+        at_cap.candidates[at_cap.fastest]
+            .navigation
+            .as_ref()
+            .unwrap()
+            .guidance
+            .len(),
+        14_999
+    );
+    check_outcome_invariants(&at_cap).expect("14,999件はエンジン側も通す");
+    assert!(render_route_response(&at_cap).is_ok());
+
+    let over_cap = make(NAV_MAX_GUIDANCE_STEPS + 1);
+    assert_eq!(
+        over_cap.candidates[over_cap.fastest]
+            .navigation
+            .as_ref()
+            .unwrap()
+            .guidance
+            .len(),
+        15_000
+    );
+    let engine_err = check_outcome_invariants(&over_cap).expect_err("15,000件はエンジン側も拒否");
+    assert!(engine_err.contains("案内地点数"), "{engine_err}");
+    let dto_err = rejection(&over_cap);
+    assert!(dto_err.contains("案内地点数"), "{dto_err}");
+}
+
+/// 要素数上限（頂点15,000・区間9,767・案内14,999）を満たす最大の3選定経路で、
+/// OpenAPI上限内なら11,400,000バイト以内に収まることと、`navigation_bytes > limit` の
+/// 拒否分岐が直接機能することを検証する。
+#[test]
+fn navigation_byte_limit_branch_is_exercised_within_element_caps() {
+    let mut outcome = middle_outcome();
+    assert_eq!(outcome.fastest, 0);
+    assert_eq!(outcome.middle, Some(1));
+    assert_eq!(outcome.safest, Some(2));
+
+    let vertices: Vec<LonLat> = (0..NAV_MAX_VERTICES)
+        .map(|i| LonLat::new(139.0 + i as f64 * 1e-6, 35.0))
+        .collect();
+    let mut distances: Vec<f64> = (0..NAV_MAX_VERTICES)
+        .map(|i| i as f64 * 22.123_456_789_012_3)
+        .collect();
+    distances[0] = 0.0;
+    let length_m = *distances.last().unwrap();
+
+    let sections: Vec<NavigationSection> = (0..NAV_MAX_SECTIONS as u32)
+        .map(|j| {
+            let base = j as f64 * (length_m / NAV_MAX_SECTIONS as f64);
+            let start_m = (base + 0.123_456_789_012_3).min(length_m);
+            let end_m = (base + 1.234_567_890_123_4).min(length_m);
+            NavigationSection {
+                start_segment_index: j * 2,
+                end_segment_index: j * 2,
+                start_m,
+                end_m: end_m.max(start_m),
+                severity_weight: MAX_SAFE_INTEGER,
+            }
+        })
+        .collect();
+    let display_sections: Vec<HighRiskSegment> = (0..100u32)
+        .map(|j| HighRiskSegment {
+            segment_index: j * 2,
+            source_vertex_start_index: j,
+            start: vertices[j as usize],
+            end: vertices[j as usize + 1],
+            severity_weight: MAX_SAFE_INTEGER,
+        })
+        .collect();
+    let mut guidance = Vec::with_capacity(NAV_MAX_GUIDANCE_STEPS);
+    for i in 0..NAV_MAX_GUIDANCE_STEPS - 1 {
+        guidance.push(GuidanceStep {
+            maneuver: Maneuver::SlightRight,
+            at_m: (i as f64 * (length_m / NAV_MAX_GUIDANCE_STEPS as f64) + 0.123_456_789_012)
+                .min(length_m),
+        });
+    }
+    guidance.push(GuidanceStep {
+        maneuver: Maneuver::Arrive,
+        at_m: length_m,
+    });
+
+    for candidate in &mut outcome.candidates {
+        candidate.path.coordinates = vertices.clone();
+        candidate.high_risk_total = NAV_MAX_SECTIONS as u64;
+        candidate.high_risk_sections = display_sections.clone();
+        candidate.navigation = Some(NavigationData {
+            projection_lat_deg: 35.123_456_789_012_3,
+            length_m,
+            vertex_distances_m: distances.clone(),
+            sections: sections.clone(),
+            guidance: guidance.clone(),
+        });
+    }
+
+    check_outcome_invariants(&outcome).expect("要素数上限内の3選定経路は不変条件を満たす");
+    assert!(render_route_response(&outcome).is_ok());
+    let nav_bytes = measured_navigation_bytes(&outcome);
+    assert!(
+        nav_bytes > 8_000_000 && nav_bytes <= MAX_NAVIGATION_BYTES,
+        "3選定経路の最大navigationサイズ={nav_bytes}"
+    );
+    assert!(render_route_response_with_navigation_limit(&outcome, nav_bytes).is_ok());
+    let err = render_route_response_with_navigation_limit(&outcome, nav_bytes - 1)
+        .expect_err("上限を1バイト超えると拒否する")
+        .0;
+    assert!(err.contains("バイトを超えた"), "{err}");
 }
 
 /// 選定状態に関係なく、全候補のgeometry・duration・distance・座標をOpenAPIの範囲で検査する。

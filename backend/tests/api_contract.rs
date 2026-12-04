@@ -7,10 +7,12 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use accident_route_backend::api::error::ApiError;
 use accident_route_backend::api::route_request::parse_route_request;
 use accident_route_backend::contract::{
     DayClassification, DayTypeReason, EngineError, RouteEngine, RoutingRequest,
@@ -515,4 +517,112 @@ async fn c2_covers_every_error_code_and_weather_status() {
             .len(),
         4
     );
+}
+
+fn parse_openapi_error_codes(yaml: &str) -> BTreeSet<String> {
+    let lines: Vec<&str> = yaml.lines().collect();
+    let indent_of = |line: &str| line.bytes().take_while(|&b| b == b' ').count();
+
+    let err_idx = lines
+        .iter()
+        .position(|l| l.trim() == "ErrorResponse:")
+        .expect("openapi.yaml に ErrorResponse: がない");
+    let err_indent = indent_of(lines[err_idx]);
+
+    let mut code_idx = None;
+    for (i, line) in lines.iter().enumerate().skip(err_idx + 1) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if indent_of(line) <= err_indent {
+            break;
+        }
+        if line.trim() == "code:" {
+            code_idx = Some(i);
+            break;
+        }
+    }
+    let code_idx = code_idx.expect("ErrorResponse に code: がない");
+    let code_indent = indent_of(lines[code_idx]);
+
+    for (i, line) in lines.iter().enumerate().skip(code_idx + 1) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let ind = indent_of(line);
+        if ind <= code_indent {
+            break;
+        }
+        if let Some(rest) = line.trim().strip_prefix("enum:") {
+            let rest = rest.trim();
+            if let Some(inner) = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                return inner
+                    .split(',')
+                    .map(|item| item.trim().trim_matches(&['\'', '"'][..]).to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            let mut codes = BTreeSet::new();
+            for item_line in lines.iter().skip(i + 1) {
+                if item_line.trim().is_empty() {
+                    continue;
+                }
+                if indent_of(item_line) <= ind {
+                    break;
+                }
+                if let Some(value) = item_line.trim().strip_prefix('-') {
+                    codes.insert(value.trim().trim_matches(&['\'', '"'][..]).to_owned());
+                }
+            }
+            return codes;
+        }
+    }
+    panic!("ErrorResponse.error.code に enum がない");
+}
+
+#[test]
+fn openapi_error_response_codes_match_all_api_error_variants() {
+    let openapi_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/api/openapi.yaml");
+    let yaml = std::fs::read_to_string(&openapi_path)
+        .unwrap_or_else(|e| panic!("{} を読めない: {e}", openapi_path.display()));
+    let openapi_codes = parse_openapi_error_codes(&yaml);
+
+    let all_errors = [
+        ApiError::InvalidRequest("test"),
+        ApiError::NotFound,
+        ApiError::MethodNotAllowed("GET"),
+        ApiError::RouteTooLong,
+        ApiError::NoRoute,
+        ApiError::ExternalApi("test"),
+        ApiError::DataUnavailable,
+        ApiError::ServiceBusy,
+        ApiError::Internal,
+        ApiError::ReportNotFound,
+        ApiError::AlreadyVoted,
+        ApiError::VoteLimit,
+    ];
+    let api_codes: BTreeSet<String> = all_errors
+        .iter()
+        .map(|err| {
+            // 全バリアント網羅をコンパイル時に保証する。
+            match err {
+                ApiError::InvalidRequest(_)
+                | ApiError::NotFound
+                | ApiError::MethodNotAllowed(_)
+                | ApiError::RouteTooLong
+                | ApiError::NoRoute
+                | ApiError::ExternalApi(_)
+                | ApiError::DataUnavailable
+                | ApiError::ServiceBusy
+                | ApiError::Internal
+                | ApiError::ReportNotFound
+                | ApiError::AlreadyVoted
+                | ApiError::VoteLimit => err.code().to_owned(),
+            }
+        })
+        .collect();
+
+    assert!(openapi_codes.contains("already_voted"));
+    assert!(openapi_codes.contains("vote_limit"));
+    assert_eq!(openapi_codes, api_codes);
 }

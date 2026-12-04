@@ -127,3 +127,21 @@ impl RouteEngine for RoutingEngine {
         super::evaluate::evaluate(self, query, cancel)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_search_params_match_expected_budget_and_limits() {
+        assert_eq!(
+            ENGINE_SEARCH_PARAMS,
+            SearchParams {
+                rcsp_budget_ms: 2_000,
+                larac_iterations: 10,
+                ellipse_node_limit: 300_000,
+                rcsp_label_limit: 2_000_000,
+            }
+        );
+    }
+}

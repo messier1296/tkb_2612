@@ -7,3 +7,10 @@ frontend/coverage/
 
 # Routing work outputs (logs, intermediate files)
 /data/work/
+
+# Local secrets and environment files
+*.key
+.env
+.env.*
+!.env.example
+!frontend/.env.example

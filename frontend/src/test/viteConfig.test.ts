@@ -14,7 +14,10 @@ const config = viteConfig as UserConfigFnObject;
 beforeEach(() => vi.mocked(loadEnv).mockReturnValue({}));
 
 it("defaults to the local backend without rewriting /api paths", () => {
-  expect(config({ mode: "test", command: "serve" }).server?.proxy).toEqual({
+  const result = config({ mode: "test", command: "serve" });
+  expect(result.server?.port).toBe(5173);
+  expect(result.server?.strictPort).toBe(true);
+  expect(result.server?.proxy).toEqual({
     "/api": "http://127.0.0.1:8000",
   });
   expect(loadEnv).toHaveBeenCalledWith(

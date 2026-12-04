@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
 import { build } from "vite";
 import { expect, it } from "vitest";
@@ -65,6 +65,29 @@ it("生成SWが出力一覧を保存し、同一ビルドでは同じversion、p
           { src: expect.stringMatching(/^\/assets\/acciless-navi-icon-512-[0-9a-f]{8}\.png$/), sizes: "512x512", type: "image/png" },
         ],
       });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("ビルド後のdist/index.htmlがno-referrerとuse-credentials付きmanifestリンクを保持する", async () => {
+  const root = await mkdtemp(join(tmpdir(), "acciless-pwa-html-"));
+  try {
+    await mkdir(join(root, "src"), { recursive: true });
+    await mkdir(join(root, "brand"), { recursive: true });
+    for (const size of [32, 180, 192, 512]) {
+      await writeFile(join(root, `brand/acciless-navi-icon-${size}.png`), `icon-${size}`);
+    }
+    await writeFile(join(root, "brand/acciless-navi-ogp.png"), "ogp");
+    const indexHtml = await readFile(resolve(import.meta.dirname, "../../index.html"), "utf8");
+    await writeFile(join(root, "index.html"), indexHtml);
+    await writeFile(join(root, "src/main.tsx"), 'document.title = "AcciLessNavi";');
+    await build({ root, configFile: false, logLevel: "silent", plugins: [pwaBuild()] });
+    const distHtml = await readFile(join(root, "dist/index.html"), "utf8");
+    expect(distHtml).toMatch(/<meta\s+name="referrer"\s+content="no-referrer"\s*\/?>/);
+    expect(distHtml).toMatch(
+      /<link\s+rel="manifest"\s+href="\/manifest\.webmanifest"\s+crossorigin="use-credentials"\s*\/?>/,
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }

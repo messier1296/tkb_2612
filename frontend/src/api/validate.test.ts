@@ -400,13 +400,89 @@ describe("API 2.0 contract and cross-field validation", () => {
   });
 
   it("accepts a middle route with navigation", () => {
-    const result = createDemoRouteResponse(request);
-    result.safest_id = result.fastest_id;
-    result.extra_minutes = 0;
-    result.risk_reduction_percent = 0;
-    result.middle_id = result.candidates[1].id;
+    const result = createDemoRouteResponse(request, "middle");
+    expect(result.middle_id).toBe(result.candidates[1].id);
     expect(validateRouteResponse(result, request)).toBe(result);
     expect(result.candidates[1].navigation).not.toBeNull();
+  });
+
+  it.each<[string, (result: RouteResponse) => void]>([
+    [
+      "middle duration not strictly greater than fastest",
+      (result) => {
+        const fastest = result.candidates.find((r) => r.id === result.fastest_id)!;
+        const middle = result.candidates.find((r) => r.id === result.middle_id)!;
+        middle.duration = fastest.duration;
+        middle.extra_minutes = 0;
+      },
+    ],
+    [
+      "middle duration not strictly less than safest",
+      (result) => {
+        const middle = result.candidates.find((r) => r.id === result.middle_id)!;
+        const safest = result.candidates.find((r) => r.id === result.safest_id)!;
+        middle.duration = safest.duration;
+        middle.extra_minutes = safest.extra_minutes;
+      },
+    ],
+    [
+      "middle weighted_risk not strictly less than fastest",
+      (result) => {
+        const fastest = result.candidates.find((r) => r.id === result.fastest_id)!;
+        const middle = result.candidates.find((r) => r.id === result.middle_id)!;
+        middle.weighted_risk = fastest.weighted_risk;
+        middle.risk_per_km = Number(
+          (middle.weighted_risk / Math.max(middle.distance / 1000, 0.001)).toFixed(3),
+        );
+      },
+    ],
+    [
+      "middle weighted_risk not strictly greater than safest",
+      (result) => {
+        const middle = result.candidates.find((r) => r.id === result.middle_id)!;
+        const safest = result.candidates.find((r) => r.id === result.safest_id)!;
+        middle.weighted_risk = safest.weighted_risk;
+        middle.risk_per_km = Number(
+          (middle.weighted_risk / Math.max(middle.distance / 1000, 0.001)).toFixed(3),
+        );
+      },
+    ],
+    [
+      "middle id when safest_id equals fastest_id",
+      (result) => {
+        result.safest_id = result.fastest_id;
+        result.extra_minutes = 0;
+        result.risk_reduction_percent = 0;
+        result.candidates[2].navigation = null;
+      },
+    ],
+  ])("rejects %s", (_, mutate) => {
+    const result = createDemoRouteResponse(request, "middle");
+    mutate(result);
+    expect(() => validateRouteResponse(result, request)).toThrow(/API契約/);
+  });
+
+  it("accepts 14,999 guidance steps and rejects 15,000 guidance steps", () => {
+    const buildGuidance = (count: number, lengthM: number) =>
+      Array.from({ length: count }, (_, index) =>
+        index === count - 1
+          ? { maneuver: "arrive" as const, at_m: lengthM }
+          : { maneuver: "left" as const, at_m: 0 },
+      );
+
+    const accepted = createDemoRouteResponse(request);
+    accepted.candidates[0].navigation!.guidance = buildGuidance(
+      14_999,
+      accepted.candidates[0].navigation!.length_m,
+    );
+    expect(validateRouteResponse(accepted, request)).toBe(accepted);
+
+    const rejected = createDemoRouteResponse(request);
+    rejected.candidates[0].navigation!.guidance = buildGuidance(
+      15_000,
+      rejected.candidates[0].navigation!.length_m,
+    );
+    expect(() => validateRouteResponse(rejected, request)).toThrow(/API契約/);
   });
 
   it("rejects a middle id when safest is null", () => {

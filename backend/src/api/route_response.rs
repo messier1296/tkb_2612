@@ -50,15 +50,28 @@ pub struct InvalidOutcome(pub String);
 
 /// 応答JSON（空白なしUTF-8）を作る。
 pub fn render_route_response(outcome: &RouteOutcome) -> Result<Vec<u8>, InvalidOutcome> {
+    render_route_response_with_navigation_limit(outcome, MAX_NAVIGATION_BYTES)
+}
+
+/// `MAX_NAVIGATION_BYTES` の代わりに指定した上限で検査・変換する（バイト上限分岐の検証用）。
+pub fn render_route_response_with_navigation_limit(
+    outcome: &RouteOutcome,
+    max_navigation_bytes: u64,
+) -> Result<Vec<u8>, InvalidOutcome> {
     check_outcome(outcome)?;
     let dto = RouteResponseDto::new(outcome);
     let nav_bytes = navigation_bytes(&dto);
-    if nav_bytes > MAX_NAVIGATION_BYTES {
+    if nav_bytes > max_navigation_bytes {
         return Err(InvalidOutcome(format!(
-            "navigationが{MAX_NAVIGATION_BYTES}バイトを超えた"
+            "navigationが{max_navigation_bytes}バイトを超えた"
         )));
     }
     serde_json::to_vec(&dto).map_err(|e| InvalidOutcome(format!("JSONにできない: {e}")))
+}
+
+/// 選定経路分（同一IDは1回）のnavigationのコンパクトJSONバイト数。
+pub fn measured_navigation_bytes(outcome: &RouteOutcome) -> u64 {
+    navigation_bytes(&RouteResponseDto::new(outcome))
 }
 
 /// 選定経路分（同一IDは1回）のnavigationのバイト数。

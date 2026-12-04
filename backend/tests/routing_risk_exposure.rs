@@ -17,8 +17,8 @@ use accident_route_backend::domain::routing::graph::{
 };
 use accident_route_backend::domain::routing::prep::attrs::GraphAttrs;
 use accident_route_backend::domain::routing::prep::risk_fit::{
-    EXPOSURE_CATEGORIES, ExposureClusters, ExposureConfig, ExposureMethod, RiskFitConfig,
-    RiskFitInput, RiskFitOutput, fit_risk,
+    EXPOSURE_CATEGORIES, ExposureClusters, ExposureConfig, ExposureMethod, InheritedFit,
+    RiskFitConfig, RiskFitInput, RiskFitOutput, fit_risk,
 };
 use accident_route_backend::domain::routing::risk::{
     CELL_COUNT, CarExposure, CarExposureCategory, CoefRecord, RiskModel, RiskParams, RiskVariant,
@@ -703,6 +703,15 @@ fn car_exposure_is_checked_on_load() {
         ],
     });
     assert!(serde_json::from_value::<RiskParams>(clusters).is_err());
+
+    let mut with_c = params_value();
+    with_c["c"] = json!(2.0);
+    with_c["car_exposure"] = exposure_json(json!([
+        {"name": "motorway", "groups": [0], "factor": 0.5},
+        {"name": "arterial", "groups": [1, 2, 3], "factor": 1.0},
+        {"name": "local", "groups": [4, 5, 6, 7, 8, 9, 10], "factor": 2.0}
+    ]));
+    assert!(serde_json::from_value::<RiskParams>(with_c).is_err());
 
     let old = params_value();
     assert!(
@@ -1528,4 +1537,154 @@ fn osm_audit_includes_route_code_alternate_when_lengths_are_given() {
             "route-codeの延長",
         );
     }
+}
+
+#[test]
+fn inherit_with_exposure_reuses_w_and_beta_while_recomputing_exposure_for_new_train_years() {
+    let edges = vec![
+        EdgeSpecInput::road(0, 10_000),  // motorway (1 km)
+        EdgeSpecInput::road(2, 20_000),  // arterial (2 km)
+        EdgeSpecInput::road(11, 30_000), // local (3 km)
+    ];
+    let coords = coords_for(&edges);
+    let clusters = vec![ClusterRecord {
+        lat_e7: 0,
+        lon_e7: 0,
+        node_start: 0,
+        node_count: 0,
+        top_class: 11,
+        branches: 4,
+        flags: 0x01,
+        pad: [0; 3],
+    }];
+    let all_modes = Mode::Walk.mask() | Mode::Bike.mask() | Mode::Car.mask();
+    let mut accidents = Vec::new();
+    let push_edge = |accidents: &mut Vec<AccidentSpec>, year: u16, target: u32, count: usize| {
+        for i in 0..count {
+            let mut a = AccidentSpec::car_edge(year, target, 1.0);
+            a.modes = all_modes;
+            a.weather = [1, 3, 4, 5, 1][i % 5];
+            accidents.push(a);
+        }
+    };
+    let push_cluster = |accidents: &mut Vec<AccidentSpec>, year: u16, count: usize| {
+        for i in 0..count {
+            let mut a = AccidentSpec::car_cluster(year, 0, 1.0);
+            a.modes = all_modes;
+            a.weather = [1, 3, 4, 5, 1][i % 5];
+            accidents.push(a);
+        }
+    };
+
+    // 2020: motorway=20, arterial=40, local=40
+    push_edge(&mut accidents, 2020, 0, 20);
+    push_edge(&mut accidents, 2020, 1, 40);
+    push_edge(&mut accidents, 2020, 2, 40);
+    push_cluster(&mut accidents, 2020, 20);
+
+    // 2021: motorway=80, arterial=20, local=60 (different category ratios!)
+    push_edge(&mut accidents, 2021, 0, 80);
+    push_edge(&mut accidents, 2021, 1, 20);
+    push_edge(&mut accidents, 2021, 2, 60);
+    push_cluster(&mut accidents, 2021, 10);
+
+    let fixture = fixture(
+        edges,
+        coords,
+        vec![2, 2, 2],
+        vec![0, 0, 0],
+        Vec::new(),
+        Vec::new(),
+        clusters,
+        accidents,
+    );
+    let rates = [9.0, 62.0, 142.0];
+    let exposure_cfg = || osm(rates, ExposureClusters::TopGroup);
+    let reference = run_output(&fixture, &[2020], Some(2021), Some(exposure_cfg()));
+
+    let inherited = InheritedFit::from_model(
+        &reference.model,
+        json!({"test": "inherit with exposure over different train_years"}),
+    )
+    .expect("参照モデルから引き継げる");
+    let input = RiskFitInput {
+        graph: &fixture.parts,
+        graph_attrs: &fixture.attrs,
+        topology: &fixture.topology,
+        accident_attrs: &fixture.accident_attrs,
+        assignment: &fixture.assignment,
+        accidents: &fixture.columns,
+    };
+    let config = RiskFitConfig {
+        train_years: vec![2020, 2021],
+        validate_year: None,
+        c: 1.0,
+        exposure: Some(exposure_cfg()),
+        inherit: Some(inherited),
+    };
+    let combined = fit_risk(&input, &config, &|_| {}).expect("inherit+exposureで推定できる");
+
+    // W・beta・beta_cluster は参照モデルと一致する。
+    for mode in Mode::ALL {
+        assert_relative(
+            *combined.model.params.beta.get(mode),
+            *reference.model.params.beta.get(mode),
+            &format!("{}のbeta", mode.as_str()),
+        );
+        assert_relative(
+            *combined.model.params.beta_cluster.get(mode),
+            *reference.model.params.beta_cluster.get(mode),
+            &format!("{}のbeta_cluster", mode.as_str()),
+        );
+        for section in ["edges", "clusters"] {
+            let ref_kinds = reference.model.params.fit[section][mode.as_str()]["kinds"]
+                .as_object()
+                .expect("参照のkinds");
+            let new_kinds = combined.model.params.fit[section][mode.as_str()]["kinds"]
+                .as_object()
+                .expect("新モデルのkinds");
+            assert_eq!(ref_kinds.len(), new_kinds.len());
+            for (kind, ref_entry) in ref_kinds {
+                let expected = ref_entry["w"].as_f64().expect("参照のW");
+                let actual = new_kinds[kind]["w"].as_f64().expect("引き継いだW");
+                assert_relative(
+                    actual,
+                    expected,
+                    &format!("{}の{section}{kind}のW", mode.as_str()),
+                );
+            }
+        }
+    }
+
+    // car_exposure の件数・係数は新しい train_years ([2020, 2021]) を反映する。
+    // 2020+2021 の合計: motorway=100, arterial=60, local=100（辺）+30（top_class=11の交差点）=130
+    // 延長=[1.0, 2.0, 3.0] km
+    let expected_counts = [100.0, 60.0, 130.0];
+    let lengths = [1.0, 2.0, 3.0];
+    let traffic = [
+        (expected_counts[0] / lengths[0]) / rates[0],
+        (expected_counts[1] / lengths[1]) / rates[1],
+        (expected_counts[2] / lengths[2]) / rates[2],
+    ];
+    let expected_factors = [traffic[1] / traffic[0], 1.0, traffic[1] / traffic[2]];
+    for cat in 0..3 {
+        assert_relative(
+            value(&combined.audit["exposure"]["categories"][cat], "count"),
+            expected_counts[cat],
+            "新train_yearsの件数",
+        );
+        assert_relative(
+            category(&combined.model, cat).factor,
+            expected_factors[cat],
+            "新train_yearsの係数",
+        );
+    }
+    assert!(
+        (category(&combined.model, 0).factor - category(&reference.model, 0).factor).abs() > 1e-3,
+        "motorwayの係数が参照モデルから更新されているはず"
+    );
+    assert!(
+        (category(&combined.model, 2).factor - category(&reference.model, 2).factor).abs() > 1e-3,
+        "localの係数が参照モデルから更新されているはず"
+    );
 }

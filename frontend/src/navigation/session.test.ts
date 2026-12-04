@@ -1,14 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { RealClock } from "./clock";
 import { NavigationSession, type NavigationSnapshot } from "./session";
 import type { SpeechAdapter, SpeechVoice } from "./speech";
 import { localPosition, testRoute } from "./test-utils";
 import { ACCURACY_LIMIT_M, CONFIRM_MS, NO_FIX_GRACE_MS, ROUTE_CORRIDOR_MIN_M } from "./thresholds";
+import type { WakeLockApi } from "./wakeLock";
 
 type Success = (position: GeolocationPosition) => void;
 type Failure = (error: GeolocationPositionError) => void;
 
-function setup(options: { sections?: { start_m: number; end_m: number }[]; voices?: SpeechVoice[]; hangAfterStart?: boolean } = {}) {
-  const route = testRoute([0, 3000], 2000);
+function setup(options: {
+  route?: ReturnType<typeof testRoute>;
+  sections?: { start_m: number; end_m: number }[];
+  voices?: SpeechVoice[];
+  hangAfterStart?: boolean;
+  wakeLock?: WakeLockApi;
+} = {}) {
+  const route = options.route ?? testRoute([0, 3000], 2000);
   route.navigation!.sections = (options.sections ?? []).map((section, index) => ({
     id: `route-1:nav-${index}-${index}`,
     start_segment_index: index,
@@ -46,7 +54,7 @@ function setup(options: { sections?: { start_m: number; end_m: number }[]; voice
     mode: "car",
     kind: "device",
     startMessage: "ナビを開始します",
-    deps: { geolocation, speech, wakeLock: undefined },
+    deps: { geolocation, speech, wakeLock: options.wakeLock },
     onChange: (snapshot) => snapshots.push(snapshot),
   });
   return {
@@ -297,6 +305,168 @@ describe("NavigationSession: 現在地からの再検索の案内（7.5）", () 
     for (let i = 0; i < 13; i++) feed(135, 10, 120);
     expect(last().phase).toBe("deviated");
     expect(last().reSearchAvailable).toBe(true);
+    session.stop();
+  });
+});
+
+describe("NavigationSession: ライフサイクル・実機保留・模擬時計の境界", () => {
+  it("M11: suspendForLifecycle('hidden')は経過時間で自動再開せず、明示再開では全経路再確認かつ重複通知しない", async () => {
+    const release = vi.fn().mockResolvedValue(undefined);
+    const wakeLock: WakeLockApi = {
+      request: vi.fn().mockResolvedValue({ addEventListener: vi.fn(), release }),
+    };
+    const { session, feed, geolocation, spoken, last } = setup({
+      sections: [{ start_m: 0, end_m: 300 }],
+      wakeLock,
+    });
+    session.begin();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(last().wakeLock).toBe("held");
+    vi.advanceTimersByTime(11_000);
+    for (let i = 0; i < 6; i++) feed(10 + i * 10);
+    expect(last().phase).toBe("tracking");
+    expect(last().alertIds).toEqual(["route-1:nav-0-0"]);
+    expect(spoken.filter((text) => text !== "ナビを開始します")).toHaveLength(1);
+
+    session.suspendForLifecycle("hidden");
+    expect(last().phase).toBe("paused");
+    expect(last().pauseReason).toBe("hidden");
+    expect(last().match.status).toBe("paused");
+    expect(geolocation.clearWatch).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledTimes(1);
+
+    // 時間が経過しても自動再開しない。
+    vi.advanceTimersByTime(60_000);
+    expect(last().phase).toBe("paused");
+    expect(last().pauseReason).toBe("hidden");
+    expect(geolocation.watchPosition).toHaveBeenCalledTimes(1);
+
+    // 明示再開後は全経路で再確認を要し、同じ区間の通知は重複しない。
+    session.resume();
+    expect(last().phase).toBe("waiting");
+    expect(last().pauseReason).toBeNull();
+    expect(geolocation.watchPosition).toHaveBeenCalledTimes(2);
+    for (let i = 0; i < CONFIRM_MS / 1000; i++) {
+      feed(100 + i * 10);
+      expect(last().phase).not.toBe("tracking");
+    }
+    feed(100 + (CONFIRM_MS / 1000) * 10);
+    expect(last().phase).toBe("tracking");
+    expect(last().alertIds).toEqual(["route-1:nav-0-0"]);
+    expect(spoken.filter((text) => text !== "ナビを開始します")).toHaveLength(1);
+    session.stop();
+  });
+
+  it("実機GPSで曖昧なM6相当の測位が70秒超続いても照合保留のままでsim-limit自動停止・通知・到着をしない", () => {
+    const roundTrip = testRoute([0, 200, 0, 100], 50);
+    const { session, feed, spoken, snapshots, last } = setup({
+      route: roundTrip,
+      sections: [{ start_m: 0, end_m: 200 }],
+    });
+    session.begin();
+    for (let s = 0; s < 75; s++) feed(100);
+    expect(last().phase).toBe("matching-hold");
+    expect(last().pauseReason).toBeNull();
+    expect(last().simStopReason).toBeNull();
+    expect(last().match.status).toBe("matching-hold");
+    expect(last().match.p).toBeNull();
+    expect(last().alertIds).toEqual([]);
+    expect(last().alertMessage).toBeNull();
+    expect(snapshots.every((s) => s.pauseReason !== "sim-limit")).toBe(true);
+    expect(snapshots.every((s) => s.phase !== "arrived")).toBe(true);
+    expect(snapshots.every((s) => s.alertIds.length === 0)).toBe(true);
+    expect(spoken).toEqual(["ナビを開始します"]);
+    session.stop();
+  });
+
+  it("setMultiplierは変更前の経過を旧倍率で進めてから新倍率を適用する（500ms×1 + 500ms×8 = 4500ms）", () => {
+    let mono = 0;
+    const clock = new RealClock(() => Date.now(), () => mono);
+    const route = testRoute([0, 600], 100);
+    const session = new NavigationSession({
+      route,
+      selection: "fastest",
+      mode: "walk",
+      kind: "simulation",
+      simulation: { seed: 1, multiplier: 1, jitter: false },
+      startMessage: "模擬走行を開始します。実際の現在地ではありません",
+      deps: { speech: null, wakeLock: undefined, clock },
+      onChange: () => {},
+    });
+    session.begin();
+    expect(session.sourceNow()).toBe(0);
+    mono = 500;
+    session.setMultiplier(8);
+    expect(session.sourceNow()).toBe(500);
+    mono = 1000;
+    vi.advanceTimersByTime(250);
+    expect(session.sourceNow()).toBe(4500);
+    session.stop();
+  });
+
+  it("模擬走行中に実時間5秒超のタイマー欠落が起きるとtimer-gapで一時停止し、判定器・音声・Wake Lockを停止する", async () => {
+    let mono = 0;
+    const clock = new RealClock(() => Date.now(), () => mono);
+    const release = vi.fn().mockResolvedValue(undefined);
+    const wakeLock: WakeLockApi = {
+      request: vi.fn().mockResolvedValue({ addEventListener: vi.fn(), release }),
+    };
+    const voice: SpeechVoice = { lang: "ja-JP", localService: true };
+    const spoken: string[] = [];
+    const speech: SpeechAdapter = {
+      getVoices: () => [voice],
+      speak: vi.fn((text, _voice, events) => {
+        spoken.push(text);
+        events.onStart();
+        // 開始発話は終了させ、走行中の接近通知発話は取消されるまで発話中として残す。
+        if (spoken.length === 1) events.onEnd();
+      }),
+      cancel: vi.fn(),
+    };
+    const route = testRoute([0, 600], 100);
+    route.navigation!.sections = [{
+      id: "route-1:nav-0-0",
+      start_segment_index: 0,
+      end_segment_index: 0,
+      start_m: 160,
+      end_m: 300,
+      severity_weight: 3,
+    }];
+    route.high_risk_total = 1;
+    const session = new NavigationSession({
+      route,
+      selection: "fastest",
+      mode: "walk",
+      kind: "simulation",
+      simulation: { seed: 1, multiplier: 1, jitter: false },
+      startMessage: "模擬走行を開始します。実際の現在地ではありません",
+      deps: { speech, wakeLock, clock },
+      onChange: () => {},
+    });
+    session.begin();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(session.getSnapshot().wakeLock).toBe("held");
+    // 開始発話から実時間10秒以上あけて接近通知の発話を開始させる（speed=6m/s、14秒で84m=160mの80m手前、15秒で発話）。
+    for (let i = 0; i < 64; i++) {
+      mono += 250;
+      vi.advanceTimersByTime(250);
+    }
+    expect(session.getSnapshot().phase).toBe("tracking");
+    expect(speech.speak).toHaveBeenCalledTimes(2);
+    vi.mocked(speech.cancel).mockClear();
+
+    mono += 5001;
+    vi.advanceTimersByTime(250);
+    const paused = session.getSnapshot();
+    expect(paused.phase).toBe("paused");
+    expect(paused.pauseReason).toBe("timer-gap");
+    expect(paused.match.status).toBe("paused");
+    expect(paused.simulation?.running).toBe(false);
+    expect(speech.cancel).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(paused.wakeLock).toBe("unknown");
     session.stop();
   });
 });

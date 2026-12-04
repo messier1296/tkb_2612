@@ -1,8 +1,7 @@
-import type { components } from "../api/generated/schema";
-import type { RouteCandidate } from "../lib/types";
+import type { NavigationData, RouteCandidate } from "../lib/types";
 
 /** フロントの案内表示モデル。APIの案内地点をこの距離軸で受け取る。 */
-export type Maneuver = components["schemas"]["GuidanceStep"]["maneuver"];
+export type Maneuver = NavigationData["guidance"][number]["maneuver"];
 
 export interface GuidanceStep {
   id: string;
