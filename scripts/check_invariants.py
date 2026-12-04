@@ -96,6 +96,45 @@ def check_openapi(errors: list[str]) -> dict[str, Any]:
     return spec
 
 
+def check_openapi_route_examples(spec: dict[str, Any], errors: list[str]) -> None:
+    """Verify internal arithmetic consistency across all POST /api/route 200 OpenAPI examples."""
+    examples = (
+        spec["paths"]["/api/route"]["post"]["responses"]["200"]["content"]["application/json"]["examples"]
+    )
+    for ex_name, ex_obj in examples.items():
+        val = ex_obj.get("value")
+        if not isinstance(val, dict):
+            continue
+        cands = val.get("candidates") or []
+        fastest_id = val.get("fastest_id")
+        detour_limit = float(val.get("detour_limit_min", 0.0))
+        fastest = next((c for c in cands if c.get("id") == fastest_id), None)
+        if fastest is None:
+            fail(errors, f"OpenAPI example {ex_name}: fastest_id {fastest_id!r} not in candidates")
+            continue
+        f_dur = float(fastest["duration"])
+        for c in cands:
+            cid = c.get("id")
+            dur = float(c["duration"])
+            dist = float(c["distance"])
+            extra = float(c["extra_minutes"])
+            expected_extra = round((dur - f_dur) / 60.0, 3)
+            if abs(extra - expected_extra) > 0.0011:
+                fail(errors, f"OpenAPI example {ex_name}/{cid}: extra_minutes={extra} != {expected_extra}")
+            expected_rpk = round(float(c["weighted_risk"]) / max(dist / 1000.0, 0.001), 3)
+            if abs(float(c["risk_per_km"]) - expected_rpk) > 0.0011:
+                fail(errors, f"OpenAPI example {ex_name}/{cid}: risk_per_km={c['risk_per_km']} != {expected_rpk}")
+            expected_within = dur <= f_dur + detour_limit * 60.0 + 1e-6
+            if bool(c["within_detour"]) != expected_within:
+                fail(errors, f"OpenAPI example {ex_name}/{cid}: within_detour={c['within_detour']} != {expected_within}")
+            pts_len = len((c.get("accident_points") or {}).get("features") or [])
+            if int(c["points_shown"]) != pts_len:
+                fail(errors, f"OpenAPI example {ex_name}/{cid}: points_shown={c['points_shown']} != {pts_len}")
+            hr_len = len((c.get("high_risk_sections") or {}).get("features") or [])
+            if hr_len != min(int(c["high_risk_total"]), 100):
+                fail(errors, f"OpenAPI example {ex_name}/{cid}: high_risk_sections len={hr_len} != min({c['high_risk_total']}, 100)")
+
+
 def check_cross_layer_limits(spec: dict[str, Any], errors: list[str]) -> None:
     rr_rs = (ROOT / "backend/src/api/route_response.rs").read_text(encoding="utf-8")
     val_ts = (ROOT / "frontend/src/api/validate.ts").read_text(encoding="utf-8")
@@ -260,6 +299,7 @@ def check_security_and_packaging(errors: list[str]) -> None:
 def main() -> int:
     errors: list[str] = []
     spec = check_openapi(errors)
+    check_openapi_route_examples(spec, errors)
     check_cross_layer_limits(spec, errors)
     check_timeout_budget(errors)
     check_toolchain_sync(errors)

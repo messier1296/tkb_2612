@@ -5,19 +5,13 @@ import { describe, expect, it } from "vitest";
 
 const SRC_ROOT = resolve(import.meta.dirname, "..");
 
-const PURE_NAVIGATION_MODULES = [
-  "geometry.ts",
-  "preflight.ts",
-  "remaining.ts",
-  "clock.ts",
-  "source.ts",
-  "simulator.ts",
-  "matcher.ts",
-  "alerts.ts",
-  "deviation.ts",
-  "guidance.ts",
-  "thresholds.ts",
-] as const;
+/** Browser/platform adapters allowed to touch browser APIs or orchestrate them. All other non-test files under navigation/ MUST stay pure. */
+const NAVIGATION_ADAPTER_FILES = new Set([
+  "device.ts",
+  "speech.ts",
+  "wakeLock.ts",
+  "session.ts",
+]);
 
 const FORBIDDEN_IMPORT_PREFIXES = [
   "react",
@@ -25,6 +19,10 @@ const FORBIDDEN_IMPORT_PREFIXES = [
   "../api/",
   "../components/",
   "../state/",
+  "./device",
+  "./speech",
+  "./wakeLock",
+  "./session",
 ] as const;
 
 const FORBIDDEN_GLOBALS = [
@@ -44,6 +42,20 @@ const FORBIDDEN_UPSTREAM_TOKENS = [
   "GEOAPIFY_API_KEY",
   "backend/data",
 ] as const;
+
+/** Product safety, statistical-framing, passive-UX, and canonical-terminology prohibitions (replaces prose copy rules). */
+const FORBIDDEN_UI_COPY_TOKENS = [
+  "安全を保証します",
+  "事故確率",
+  "事故が減る",
+  "中間案",
+  "事故考慮経路",
+  "回避して",
+  "避けてください",
+  "停止したため安全",
+] as const;
+
+const ROUTE_AND_NAV_FORBIDDEN_TOKENS = ["おすすめ"] as const;
 
 /** Strip line and block comments while keeping string/template literals intact. */
 function stripComments(source: string): string {
@@ -98,12 +110,29 @@ function listNonTestSourceFiles(dir: string): string[] {
   return files.sort();
 }
 
+function listPureNavigationFiles(): string[] {
+  const navDir = join(SRC_ROOT, "navigation");
+  return readdirSync(navDir, { withFileTypes: true })
+    .filter(
+      (entry) =>
+        entry.isFile() &&
+        entry.name.endsWith(".ts") &&
+        !/\.test\.ts$/.test(entry.name) &&
+        !NAVIGATION_ADAPTER_FILES.has(entry.name),
+    )
+    .map((entry) => entry.name)
+    .sort();
+}
+
 describe("frontend architecture boundaries", () => {
-  it("keeps pure navigation modules free of UI/API/state imports and browser globals", () => {
+  it("keeps ALL non-adapter navigation modules free of UI/API/state/session/adapter imports and browser globals", () => {
+    const pureFiles = listPureNavigationFiles();
+    expect(pureFiles.length).toBeGreaterThanOrEqual(11);
+
     const violations: string[] = [];
     const globalPattern = new RegExp(`\\b(${FORBIDDEN_GLOBALS.join("|")})\\b`, "g");
 
-    for (const fileName of PURE_NAVIGATION_MODULES) {
+    for (const fileName of pureFiles) {
       const fullPath = join(SRC_ROOT, "navigation", fileName);
       const raw = readFileSync(fullPath, "utf8");
       const code = stripComments(raw);
@@ -133,6 +162,49 @@ describe("frontend architecture boundaries", () => {
       for (const token of FORBIDDEN_UPSTREAM_TOKENS) {
         if (content.includes(token)) {
           violations.push(`${rel}: contains forbidden token "${token}"`);
+        }
+      }
+    }
+
+    expect(violations).toEqual([]);
+  });
+
+  it("enforces canonical route labels, reference disclaimer, and forbids safety-guarantee or directive UX copy", () => {
+    const callouts = readFileSync(join(SRC_ROOT, "components", "RouteCallouts.tsx"), "utf8");
+    expect(callouts).toContain('FASTEST_LABEL = "最短時間"');
+    expect(callouts).toContain('MIDDLE_LABEL = "バランス"');
+    expect(callouts).toContain('SAFE_LABEL = "安全重視"');
+
+    const notes = readFileSync(join(SRC_ROOT, "components", "RouteResultNotes.tsx"), "utf8");
+    expect(notes).toContain("過去の事故に基づく参考指標です。事故に遭う確率や安全性を保証するものではありません。");
+
+    const navPanel = readFileSync(join(SRC_ROOT, "components", "NavigationPanel.tsx"), "utf8");
+    expect(navPanel).toContain("過去事故の参考情報です。現在の危険や安全を保証するものではありません");
+
+    const files = listNonTestSourceFiles(SRC_ROOT).filter((f) => {
+      const rel = relative(SRC_ROOT, f).replaceAll("\\", "/");
+      return (rel.endsWith(".ts") || rel.endsWith(".tsx")) && !rel.startsWith("api/generated/");
+    });
+
+    const violations: string[] = [];
+    for (const fullPath of files) {
+      const code = stripComments(readFileSync(fullPath, "utf8"))
+        .replaceAll("事故確率ではなく", "");
+      const rel = relative(SRC_ROOT, fullPath).replaceAll("\\", "/");
+      for (const token of FORBIDDEN_UI_COPY_TOKENS) {
+        if (code.includes(token)) {
+          violations.push(`${rel}: contains forbidden UI copy token "${token}"`);
+        }
+      }
+      if (
+        rel.startsWith("navigation/") ||
+        rel.startsWith("components/Route") ||
+        rel.startsWith("components/Navigation")
+      ) {
+        for (const token of ROUTE_AND_NAV_FORBIDDEN_TOKENS) {
+          if (code.includes(token)) {
+            violations.push(`${rel}: contains forbidden route/nav copy token "${token}"`);
+          }
         }
       }
     }
