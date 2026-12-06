@@ -8,25 +8,32 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use syn::punctuated::Punctuated;
+use syn::visit::Visit;
+use syn::{AttrStyle, Attribute, Expr, ExprLit, Lit, Meta, Token};
+
+fn rust_files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(rust_files_under(&path));
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    files
+}
 
 /// `src/<module>` 以下の.rsファイル（`src/<module>.rs` の単一ファイルも含む）。
 /// まだ無いモジュール（②の `src/bin/` 等）は空。
 fn rust_files(module: &str) -> Vec<PathBuf> {
-    fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                walk(&path, files);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                files.push(path);
-            }
-        }
-    }
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     let dir = src.join(module);
     if dir.is_dir() {
-        walk(&dir, &mut files);
+        files = rust_files_under(&dir);
     }
     let single = src.join(format!("{module}.rs"));
     if single.is_file() {
@@ -183,21 +190,8 @@ fn assert_data_entry_points_only(module: &str) {
 }
 
 fn all_src_rust_files() -> Vec<PathBuf> {
-    fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                walk(&path, files);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                files.push(path);
-            }
-        }
-    }
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    walk(&src, &mut files);
-    files.sort();
-    files
+    rust_files_under(&src)
 }
 
 #[test]
@@ -237,22 +231,94 @@ fn no_mmap_used() {
     }
 }
 
-#[test]
-fn no_module_level_allow_unused_variables() {
-    for file in all_src_rust_files() {
-        let source = fs::read_to_string(&file).unwrap();
-        for (n, line) in source
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| !line.trim_start().starts_with("//"))
-        {
-            let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-            assert!(
-                !compact.contains("#![allow(unused_variables)]"),
-                "{}:{}: モジュール単位の #![allow(unused_variables)] は残してはいけません",
-                file.display(),
-                n + 1
-            );
+fn check_rust_attributes(files: Vec<PathBuf>, check: impl Fn(&Attribute) -> Option<String>) {
+    struct AttributeCheck<'a, F> {
+        check: &'a F,
+        violations: Vec<String>,
+    }
+
+    impl<'ast, F: Fn(&Attribute) -> Option<String>> Visit<'ast> for AttributeCheck<'_, F> {
+        fn visit_attribute(&mut self, attr: &'ast Attribute) {
+            if let Some(violation) = (self.check)(attr) {
+                self.violations.push(violation);
+            }
         }
     }
+
+    let mut violations = Vec::new();
+    for file in files {
+        let source = fs::read_to_string(&file).unwrap();
+        let syntax =
+            syn::parse_file(&source).unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+        let mut visitor = AttributeCheck {
+            check: &check,
+            violations: Vec::new(),
+        };
+        visitor.visit_file(&syntax);
+        for violation in visitor.violations {
+            violations.push(format!("{}: {violation}", file.display()));
+        }
+    }
+    assert!(violations.is_empty(), "\n{}", violations.join("\n"));
+}
+
+#[test]
+fn no_broad_module_level_lint_suppressions() {
+    check_rust_attributes(all_src_rust_files(), |attr| {
+        if !matches!(attr.style, AttrStyle::Inner(_)) || !attr.path().is_ident("allow") {
+            return None;
+        }
+        let lints = attr
+            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            .expect("valid allow attribute");
+        let forbidden = lints
+            .iter()
+            .filter_map(|lint| match lint {
+                Meta::Path(path) => Some(
+                    path.segments
+                        .iter()
+                        .map(|segment| segment.ident.to_string())
+                        .collect::<Vec<_>>()
+                        .join("::"),
+                ),
+                _ => None,
+            })
+            .filter(|lint| {
+                matches!(
+                    lint.as_str(),
+                    "unused_variables"
+                        | "unused"
+                        | "dead_code"
+                        | "warnings"
+                        | "clippy::all"
+                        | "clippy::pedantic"
+                )
+            })
+            .collect::<Vec<_>>();
+        (!forbidden.is_empty()).then(|| {
+            format!(
+                "Remove broad module-level #![allow({})] and address the lints at their source",
+                forbidden.join(", ")
+            )
+        })
+    });
+}
+
+#[test]
+fn ignored_tests_require_a_reason() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut files = all_src_rust_files();
+    files.extend(rust_files_under(&tests));
+    check_rust_attributes(files, |attr| {
+        if !attr.path().is_ident("ignore") {
+            return None;
+        }
+        let has_reason = matches!(
+            &attr.meta,
+            Meta::NameValue(value)
+                if matches!(&value.value, Expr::Lit(ExprLit { lit: Lit::Str(reason), .. })
+                    if !reason.value().trim().is_empty())
+        );
+        (!has_reason).then(|| "Explain why the test is ignored with #[ignore = \"reason\"]".into())
+    });
 }

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -13,6 +14,8 @@ from typing import Any
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
+ALLOWED_MARKDOWN_FILES = {"README.md"}
+MAX_README_BYTES = 4096
 
 SCHEMA3_BIN_FILES = (
     "graph.bin",
@@ -28,6 +31,33 @@ SCHEMA3_BIN_FILES = (
 
 def fail(errors: list[str], msg: str) -> None:
     errors.append(msg)
+
+
+def tracked_files() -> list[str]:
+    paths = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT)
+    return [os.fsdecode(path) for path in paths.split(b"\0") if path]
+
+
+def check_markdown_policy(
+    errors: list[str], tracked: list[str], readme_bytes: int | None, gitignore: str
+) -> None:
+    guidance = "Encode rules in types/lints/tests and put plans or rationale in PR descriptions or gitignored .scratch/."
+    for file in tracked:
+        path = Path(file.lower())
+        if (
+            path.name in {"agents.md", "claude.md", ".cursorrules"}
+            or any(parts == (".cursor", "rules") for parts in zip(path.parts, path.parts[1:]))
+            or (path.name.endswith((".md", ".mdc")) and file not in ALLOWED_MARKDOWN_FILES)
+        ):
+            fail(errors, f"Remove {file!r} from Git's tracked files. {guidance}")
+
+    if readme_bytes is None:
+        fail(errors, "README.md is missing from the working tree. Restore it so its byte size can be checked.")
+    elif readme_bytes > MAX_README_BYTES:
+        fail(errors, f"README.md is {readme_bytes} bytes. Shorten it to at most {MAX_README_BYTES} bytes. {guidance}")
+
+    if ".scratch/" not in gitignore.splitlines():
+        fail(errors, "Add '.scratch/' to the root .gitignore for local plans and rationale.")
 
 
 def parse_rust_num(text: str, name: str) -> float:
@@ -245,18 +275,16 @@ def check_toolchain_sync(errors: list[str]) -> None:
             fail(errors, f"Dockerfile node major != CI node-version ({ci_node})")
 
 
-def check_security_and_packaging(errors: list[str]) -> None:
+def check_security_and_packaging(errors: list[str], tracked: list[str], gitignore: str) -> None:
     # No tracked secret files
-    tracked = subprocess.check_output(["git", "ls-files"], cwd=ROOT, text=True).splitlines()
     for f in tracked:
         name = Path(f).name
         if name.endswith(".key") or (name == ".env" or (name.startswith(".env.") and not name.endswith(".example"))):
             fail(errors, f"Secret/env file must not be tracked in git: {f}")
 
     # .gitignore covers *.key and .env
-    gi = (ROOT / ".gitignore").read_text(encoding="utf-8")
     for pat in ("*.key", ".env"):
-        if pat not in gi.splitlines():
+        if pat not in gitignore.splitlines():
             fail(errors, f"Root .gitignore missing {pat!r}")
 
     # .dockerignore excludes secrets and never allows accident/ or staging
@@ -303,13 +331,17 @@ def main() -> int:
     check_cross_layer_limits(spec, errors)
     check_timeout_budget(errors)
     check_toolchain_sync(errors)
-    check_security_and_packaging(errors)
+    tracked = tracked_files()
+    gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
+    readme = ROOT / "README.md"
+    check_markdown_policy(errors, tracked, readme.stat().st_size if readme.is_file() else None, gitignore)
+    check_security_and_packaging(errors, tracked, gitignore)
 
     if errors:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
-    print("All cross-layer, OpenAPI, toolchain, packaging, and security invariants passed.")
+    print("All cross-layer, OpenAPI, toolchain, Markdown, packaging, and security invariants passed.")
     return 0
 
 

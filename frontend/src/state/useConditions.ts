@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getConditions } from "../api/client";
 import { describeError } from "../api/errorMessage";
 import type { AutoFields } from "../components/ConditionFields";
@@ -82,14 +82,27 @@ export function useConditions({ origin, dest, scenario, onEdit }: Options) {
   const lastAutoAt = useRef(0);
   const request = useRef<AbortController | null>(null);
   const generation = useRef(0);
-  const confirmed = !!origin && !!dest;
+  const originLat = origin?.lat;
+  const originLon = origin?.lon;
+  const destLat = dest?.lat;
+  const destLon = dest?.lon;
+  const locations = useMemo(
+    () => ({
+      origin: originLat === undefined || originLon === undefined
+        ? null : { lat: originLat, lon: originLon },
+      dest: destLat === undefined || destLon === undefined
+        ? null : { lat: destLat, lon: destLon },
+    }),
+    [originLat, originLon, destLat, destLon],
+  );
+  const conditionsScenario = scenario === "conditions-error" ? scenario : "normal";
   // 再検索で取得済みの条件を、同じ入力変更で重ねて取り直さないための印。
   const adopted = useRef<string | null>(null);
 
-  function updateValues(next: ConditionValues) {
+  const updateValues = useCallback((next: ConditionValues) => {
     valuesRef.current = next;
     setValues(next);
-  }
+  }, []);
 
   function change(patch: Partial<ConditionValues>) {
     onEdit();
@@ -119,12 +132,12 @@ export function useConditions({ origin, dest, scenario, onEdit }: Options) {
     setRevision((count) => count + 1);
   }
 
-  async function refresh(
+  const refresh = useCallback(async (
     signal: AbortSignal,
     currentScenario: Scenario,
     /** 7.6: 再検索の新originと、現在時刻での取得。 */
     override?: { origin: LatLon; dest: LatLon; datetime: string },
-  ): Promise<ConditionValues> {
+  ): Promise<ConditionValues> => {
     const current = ++generation.current;
     setBusy(true);
     try {
@@ -138,10 +151,11 @@ export function useConditions({ origin, dest, scenario, onEdit }: Options) {
               ? toTokyoInput(new Date())
               : dateTime,
         );
+        const coordinates = override ?? (locations.origin && locations.dest ? locations : null);
         data = await getConditions(
           datetime,
-          override ? override.origin : confirmed ? origin : undefined,
-          override ? override.dest : confirmed ? dest : undefined,
+          coordinates?.origin ?? undefined,
+          coordinates?.dest ?? undefined,
           signal,
           currentScenario === "conditions-error" ? currentScenario : "normal",
         );
@@ -165,7 +179,7 @@ export function useConditions({ origin, dest, scenario, onEdit }: Options) {
     } finally {
       if (current === generation.current) setBusy(false);
     }
-  }
+  }, [dateTime, departure, locations, updateValues]);
 
   /** frontend-spec 3: in "now" mode, conditions older than 15 minutes are fetched again first. */
   async function valuesForSearch(
@@ -206,8 +220,11 @@ export function useConditions({ origin, dest, scenario, onEdit }: Options) {
     });
   }
 
+  // Only changes to automatic request inputs trigger a fetch. Manual edits update refs.
   useEffect(() => {
-    const key = effectKey(origin, dest, departure, dateTime, revision, scenario);
+    const key = effectKey(
+      locations.origin, locations.dest, departure, dateTime, revision, conditionsScenario,
+    );
     if (adopted.current === key) {
       adopted.current = null;
       return;
@@ -216,20 +233,9 @@ export function useConditions({ origin, dest, scenario, onEdit }: Options) {
     const abort = new AbortController();
     request.current?.abort();
     request.current = abort;
-    void refresh(abort.signal, scenario).catch(() => {});
+    void refresh(abort.signal, conditionsScenario).catch(() => {});
     return () => abort.abort();
-    // Only changed locations/departure/reset trigger automatic requests, never manual field edits.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    origin?.lat,
-    origin?.lon,
-    dest?.lat,
-    dest?.lon,
-    departure,
-    dateTime,
-    revision,
-    scenario === "conditions-error",
-  ]);
+  }, [locations, departure, dateTime, revision, conditionsScenario, refresh]);
 
   useEffect(() => () => request.current?.abort(), []);
 

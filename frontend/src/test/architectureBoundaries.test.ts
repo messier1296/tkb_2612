@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { readdirSync, readFileSync } from "node:fs";
 import { extname, join, relative, resolve } from "node:path";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 const SRC_ROOT = resolve(import.meta.dirname, "..");
@@ -91,23 +92,51 @@ function isForbiddenImport(specifier: string): boolean {
 
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".css", ".json"]);
 
-function listNonTestSourceFiles(dir: string): string[] {
+function listSourceFiles(dir: string): string[] {
   const files: string[] = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = join(dir, entry.name);
-    const rel = relative(SRC_ROOT, full).replaceAll("\\", "/");
     if (entry.isDirectory()) {
-      if (rel === "test") continue;
-      files.push(...listNonTestSourceFiles(full));
-    } else if (
-      SOURCE_EXTENSIONS.has(extname(entry.name)) &&
-      !/\.test\.[^.]+$/.test(entry.name) &&
-      entry.name !== "test-utils.ts"
-    ) {
+      files.push(...listSourceFiles(full));
+    } else if (SOURCE_EXTENSIONS.has(extname(entry.name))) {
       files.push(full);
     }
   }
   return files.sort();
+}
+
+function sourcePath(file: string): string {
+  return relative(SRC_ROOT, file).replaceAll("\\", "/");
+}
+
+function listNonTestSourceFiles(dir: string): string[] {
+  return listSourceFiles(dir).filter((file) => {
+    const rel = sourcePath(file);
+    return !rel.startsWith("test/") && !/\.test\.[^.]+$/.test(rel) &&
+      rel.split("/").at(-1) !== "test-utils.ts";
+  });
+}
+
+function listNonGeneratedTypeScriptFiles(): string[] {
+  return listNonTestSourceFiles(SRC_ROOT).filter(
+    (file) => /\.tsx?$/.test(file) && !sourcePath(file).startsWith("api/generated/"),
+  );
+}
+
+function checkTypeScriptFiles(
+  files: string[],
+  check: (source: ts.SourceFile, report: (offset: number, message: string) => void) => void,
+): void {
+  const violations: string[] = [];
+  for (const file of files) {
+    const rel = sourcePath(file);
+    const source = ts.createSourceFile(rel, readFileSync(file, "utf8"), ts.ScriptTarget.Latest);
+    check(source, (offset, message) => {
+      const { line, character } = source.getLineAndCharacterOfPosition(offset);
+      violations.push(`${rel}:${line + 1}:${character + 1}: ${message}`);
+    });
+  }
+  expect(violations).toEqual([]);
 }
 
 function listPureNavigationFiles(): string[] {
@@ -125,6 +154,43 @@ function listPureNavigationFiles(): string[] {
 }
 
 describe("frontend architecture boundaries", () => {
+  it("forbids TypeScript and lint escape hatches in handwritten source", () => {
+    checkTypeScriptFiles(listNonGeneratedTypeScriptFiles(), (source, report) => {
+      for (const match of source.text.matchAll(/@ts-(?:ignore|nocheck|expect-error)\b|\beslint-disable\b/g)) {
+        report(match.index, `remove ${match[0]} and fix the underlying diagnostic`);
+      }
+
+      function visit(node: ts.Node): void {
+        if (node.kind === ts.SyntaxKind.AnyKeyword) {
+          report(node.getStart(source), "replace explicit any with a specific type or narrow unknown");
+        }
+        ts.forEachChild(node, visit);
+      }
+      visit(source);
+    });
+  });
+
+  it("forbids skipped and focused tests", () => {
+    const tests = listSourceFiles(SRC_ROOT).filter((file) => /\.test\.tsx?$/.test(file));
+    const forbiddenFunctions = new Set(["xit", "xdescribe", "fit", "fdescribe"]);
+    const forbiddenMethods = new Set(["only", "skip"]);
+    checkTypeScriptFiles(tests, (source, report) => {
+      function visit(node: ts.Node): void {
+        if (ts.isCallExpression(node)) {
+          const callee = node.expression;
+          if (
+            (ts.isIdentifier(callee) && forbiddenFunctions.has(callee.text)) ||
+            (ts.isPropertyAccessExpression(callee) && forbiddenMethods.has(callee.name.text))
+          ) {
+            report(callee.getStart(source), `run this test normally by replacing ${callee.getText(source)}`);
+          }
+        }
+        ts.forEachChild(node, visit);
+      }
+      visit(source);
+    });
+  });
+
   it("keeps ALL non-adapter navigation modules free of UI/API/state/session/adapter imports and browser globals", () => {
     const pureFiles = listPureNavigationFiles();
     expect(pureFiles.length).toBeGreaterThanOrEqual(11);
@@ -181,13 +247,8 @@ describe("frontend architecture boundaries", () => {
     const navPanel = readFileSync(join(SRC_ROOT, "components", "NavigationPanel.tsx"), "utf8");
     expect(navPanel).toContain("過去事故の参考情報です。現在の危険や安全を保証するものではありません");
 
-    const files = listNonTestSourceFiles(SRC_ROOT).filter((f) => {
-      const rel = relative(SRC_ROOT, f).replaceAll("\\", "/");
-      return (rel.endsWith(".ts") || rel.endsWith(".tsx")) && !rel.startsWith("api/generated/");
-    });
-
     const violations: string[] = [];
-    for (const fullPath of files) {
+    for (const fullPath of listNonGeneratedTypeScriptFiles()) {
       const code = stripComments(readFileSync(fullPath, "utf8"))
         .replaceAll("事故確率ではなく", "");
       const rel = relative(SRC_ROOT, fullPath).replaceAll("\\", "/");

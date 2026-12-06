@@ -192,20 +192,19 @@ function NavigationApp({
     () => buildNavigationLayers(navigation.route, navigation.snapshot),
     [navigation.route, navigation.snapshot],
   );
-  const navigationRouteId = navigation.route?.id;
+  const navigationRoute = navigation.route;
   const navigationSelection = navigation.snapshot?.selection;
   // ナビ中の地図は選んだ1本だけを描く（経路の切替は終了後だけ）。
   const navigationResult = useMemo<RouteResponse | null>(() => {
-    if (!result || !navigation.route || !navigationSelection) return null;
+    if (!result || !navigationRoute || !navigationSelection) return null;
     return {
       ...result,
-      candidates: [navigation.route],
-      fastest_id: navigation.route.id,
-      middle_id: navigationSelection === "middle" ? navigation.route.id : null,
-      safest_id: navigationSelection === "safest" ? navigation.route.id : null,
+      candidates: [navigationRoute],
+      fastest_id: navigationRoute.id,
+      middle_id: navigationSelection === "middle" ? navigationRoute.id : null,
+      safest_id: navigationSelection === "safest" ? navigationRoute.id : null,
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [result, navigationRouteId, navigationSelection]);
+  }, [result, navigationRoute, navigationSelection]);
   const reSearch = useReSearch({
     navigation,
     route,

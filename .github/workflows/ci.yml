@@ -66,6 +66,7 @@ jobs:
             docs
             frontend
             scripts
+            README.md
             Dockerfile
             .dockerignore
             .gitignore
@@ -78,6 +79,8 @@ jobs:
         run: python3 -B backend/scripts/extract_route_examples.py --check
       - name: 横断契約・OpenAPI・配備・セキュリティ不変条件の検査
         run: python3 -B scripts/check_invariants.py
+      - name: 不変条件チェッカーの単体テスト
+        run: python3 -B -m unittest discover -s scripts -p "test_*.py"
 
   frontend:
     name: frontend (C0-b, C0-c)

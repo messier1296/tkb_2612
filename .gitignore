@@ -8,6 +8,8 @@ frontend/coverage/
 # Routing work outputs (logs, intermediate files)
 /data/work/
 
+.scratch/
+
 # Local secrets and environment files
 *.key
 .env
