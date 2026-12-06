@@ -14,6 +14,11 @@
 //! 3. 各回の重み付きの最小値 `L*` から、最適リスクの下界 `ceil((L* − alpha×予算) / beta)` が得られる
 //!    （予算内のどの経路 `x` も `alpha×x.時間 + beta×x.リスク ≥ L*` かつ `x.時間 ≤ 予算`）。
 //!    リスク最小の経路 `pc` のリスクも下界。
+//!
+//! ## References
+//! - Jüttner et al., "Lagrange Relaxation Based Method for the QoS Routing Problem", IEEE INFOCOM 2001.
+//! - Handler & Zang, "A Dual Algorithm for the Constrained Shortest Path Problem", *Networks*, 1980.
+//! - Calibration & evaluation record: git commit `d85533a` (`docs/routing-reports/M5.md`).
 
 use crate::contract::{CancelToken, Interrupt};
 

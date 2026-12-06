@@ -3,6 +3,16 @@
 //! 入力はメモリ上の表だけを受け取り、ファイルの読み書きはしない。`routing_prep risk-fit` と
 //! テストが同じ [`fit_risk`] を呼ぶ。推定の式は [`RiskView`](crate::domain::routing::risk::RiskView)
 //! と同じ意味にし、辺の密度・交差点の密度・深刻度・天候の割合・縮小の母数を返す。
+//!
+//! ## References
+//! - Empirical Bayes & SPF: Hauer (1997); Hauer et al., *TRR* 1784 (2002); AASHTO *Highway Safety Manual* (2010).
+//! - Car road-category exposure statistics (MLIT primary sources, retrieved 2026-11-04; exact page citations in git commit `d85533a`, `docs/routing-exposure-plan.md` §11):
+//!   - 本田肇（国総研）「交通事故の現状と生活道路における対応」ITS Japan, 2011: <https://www.its-jp.org/wp-content/uploads/2011/03/2-1-1-honda.pdf>
+//!   - 国土交通省 第11次交通安全基本計画専門委員会 資料4（H27 道路種別死傷事故率 9/62/142 件/億台キロ）, 2020-09: <https://www8.cao.go.jp/koutu/kihon/keikaku11/senmon/k_2/pdf/s4-1.pdf>
+//!   - 国土交通省道路局「交通事故の現状」（令和2年）: <https://www.mlit.go.jp/road/road/traffic/sesaku/pdf/2-2-1.pdf>
+//!   - 国土交通省 第1回 生活道路における交通安全対策検討委員会 資料2, 2024-06-28: <https://www.mlit.go.jp/road/ir/ir-council/traffic-safety_road/pdf01/02.pdf>
+//!   - 国土交通省道路局「安全で人優先の道路空間の形成について」資料4, 2007-02-19: <https://www.mlit.go.jp/road/ir/kihon/21/4.pdf>
+//!   - 国土交通省道路局 道路行政の業績計画書・達成度報告書（平成18年）【施策-4】: <https://www.mlit.go.jp/road/ir/ir-perform/h18/04.pdf>
 use std::collections::{HashMap, HashSet};
 
 use rayon::prelude::*;

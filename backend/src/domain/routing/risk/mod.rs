@@ -2,6 +2,14 @@
 //!
 //! 事故の観測件数 `n_e` はファイルに持たない。リクエストごとに、`assignment.bin` の索引と
 //! 事故の列から、探索で触れた辺だけ計算する。
+//!
+//! ## References
+//! - Empirical Bayes: Hauer, E., *Observational Before–After Studies in Road Safety*, Pergamon, 1997;
+//!   Hauer et al., "Estimating safety by the empirical Bayes method: a tutorial", *TRR* 1784, 2002.
+//! - Safety Performance Functions (SPF) & exposure: AASHTO, *Highway Safety Manual*, 1st ed., 2010;
+//!   FHWA road-safety guidance (distinct exposure treatment for segments vs. intersections).
+//! - Calibration, exposure selection, and known limitations (~1.2x car / ~2x walk-bike underprediction,
+//!   4 Kanto urban evaluation regions): git commit `d85533a` (`docs/routing-reports/M5.md`).
 use std::collections::{HashMap, HashSet};
 
 use serde::de::Error as _;

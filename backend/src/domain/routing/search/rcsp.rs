@@ -23,6 +23,11 @@
 //! 2回通る歩道）を許す。同じ状態を2回通るラベルは、時間が正で増えるため、最初に着いたラベルに
 //! 優越されて捨てられる。時間は予算以下で、同じ状態のラベルは時間の異なる有限個なので、探索は
 //! 必ず有限で終わる。
+//!
+//! ## References
+//! - Handler & Zang, "A Dual Algorithm for the Constrained Shortest Path Problem", *Networks*, 1980.
+//! - Jüttner et al., "Lagrange Relaxation Based Method for the QoS Routing Problem", IEEE INFOCOM 2001 (initial bound).
+//! - Budget tuning (`rcsp_budget_ms=2000`, `larac_iterations=10`, `ellipse_node_limit=300_000`): git commit `d85533a` (`docs/routing-reports/M5.md`).
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
