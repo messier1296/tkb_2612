@@ -181,3 +181,78 @@ fn assert_data_entry_points_only(module: &str) {
         }
     }
 }
+
+fn all_src_rust_files() -> Vec<PathBuf> {
+    fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, files);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&src, &mut files);
+    files.sort();
+    files
+}
+
+#[test]
+fn domain_does_not_depend_on_data() {
+    assert_no_dependency("domain", &["data"]);
+}
+
+#[test]
+fn no_mmap_used() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let cargo_toml = fs::read_to_string(&manifest).unwrap();
+    for (n, line) in cargo_toml.lines().enumerate() {
+        let code = line.split('#').next().unwrap_or("");
+        assert!(
+            !code.contains("memmap"),
+            "{}:{}: Cargo.toml は memmap/memmap2 に依存してはいけません",
+            manifest.display(),
+            n + 1
+        );
+    }
+    for file in all_src_rust_files() {
+        let source = fs::read_to_string(&file).unwrap();
+        for (n, line) in source
+            .lines()
+            .enumerate()
+            .take_while(|(_, line)| line.trim() != "#[cfg(test)]")
+            .filter(|(_, line)| !line.trim_start().starts_with("//"))
+        {
+            let code = line.split("//").next().unwrap_or("");
+            assert!(
+                !code.contains("memmap") && !code.contains("libc::mmap"),
+                "{}:{}: mmap（memmap / libc::mmap）を使ってはいけません",
+                file.display(),
+                n + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn no_module_level_allow_unused_variables() {
+    for file in all_src_rust_files() {
+        let source = fs::read_to_string(&file).unwrap();
+        for (n, line) in source
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| !line.trim_start().starts_with("//"))
+        {
+            let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            assert!(
+                !compact.contains("#![allow(unused_variables)]"),
+                "{}:{}: モジュール単位の #![allow(unused_variables)] は残してはいけません",
+                file.display(),
+                n + 1
+            );
+        }
+    }
+}

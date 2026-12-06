@@ -1,5 +1,7 @@
-import { act, fireEvent, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import App from "./App";
 import { registerServiceWorker } from "./pwa/register";
 import { resetApi } from "./test/apiMock";
 import {
@@ -12,7 +14,14 @@ import {
   positionAt,
 } from "./test/navigationApp";
 
-vi.mock("./api/client", async () => (await import("./test/apiMock")).clientMock());
+const mode = vi.hoisted(() => ({ demo: true }));
+
+vi.mock("./api/client", async () => ({
+  ...(await (await import("./test/apiMock")).clientMock()),
+  get isDemo() {
+    return mode.demo;
+  },
+}));
 vi.mock("./components/LogoIntro", () => ({
   LogoIntro: ({ onComplete }: { onComplete: () => void }) => (
     <button onClick={onComplete}>動画をスキップして開始</button>
@@ -20,6 +29,7 @@ vi.mock("./components/LogoIntro", () => ({
 }));
 
 beforeEach(() => {
+  mode.demo = true;
   resetApi();
   vi.stubEnv("VITE_ENABLE_SIMULATION", "true");
 });
@@ -112,6 +122,45 @@ describe("PWAの更新待機の通知（8章）", () => {
     fireEvent.click(screen.getByRole("button", { name: "一時停止" }));
     expect(screen.queryByRole("button", { name: "再読込" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "ナビを終了" }));
+    expect(screen.getByRole("button", { name: "再読込" })).toBeVisible();
+  });
+
+  it("現在地の単発GPS取得中は再読込ボタンを隠し、取得完了後に再表示する", async () => {
+    mode.demo = false;
+    vi.stubGlobal("isSecureContext", true);
+    let onSuccess!: PositionCallback;
+    Object.defineProperty(navigator, "geolocation", {
+      configurable: true,
+      value: {
+        getCurrentPosition: vi.fn((success: PositionCallback) => {
+          onSuccess = success;
+        }),
+      },
+    });
+    const registration = Object.assign(new EventTarget(), {
+      waiting: new EventTarget() as unknown as ServiceWorker,
+      installing: null,
+    });
+    const register = vi.fn().mockResolvedValue(registration);
+    await registerServiceWorker(true, { register } as unknown as ServiceWorkerContainer);
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "動画をスキップして開始" }));
+    await user.click(screen.getByRole("button", { name: "安全経路選択ナビモード" }));
+    await user.click(screen.getByRole("button", { name: "安全経路選択ナビモード" }));
+    await screen.findByRole("combobox", { name: "出発地" });
+    expect(screen.getByRole("button", { name: "再読込" })).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "現在地を使う" }));
+    expect(onSuccess).toBeDefined();
+    expect(screen.queryByRole("button", { name: "再読込" })).not.toBeInTheDocument();
+    expect(screen.getByText("新しいバージョンがあります。検索またはナビの終了後に再読込できます。")).toBeVisible();
+
+    act(() => {
+      onSuccess({
+        coords: { latitude: 35.6812, longitude: 139.7671, accuracy: 10 },
+      } as GeolocationPosition);
+    });
     expect(screen.getByRole("button", { name: "再読込" })).toBeVisible();
   });
 });

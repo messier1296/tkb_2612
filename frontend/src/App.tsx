@@ -220,13 +220,19 @@ function NavigationApp({
   const navigationBusy = navigating || reSearching;
   useEffect(() => {
     setUpdateBlocked("navigation", navigationBusy);
+    return () => setUpdateBlocked("navigation", false);
   }, [navigationBusy]);
   useEffect(() => {
     setUpdateBlocked("search", searching);
+    return () => setUpdateBlocked("search", false);
   }, [searching]);
   const location = useCurrentLocation((place) =>
     changePlace("origin", { text: place.label, place }),
   );
+  useEffect(() => {
+    setUpdateBlocked("gps", location.locating);
+    return () => setUpdateBlocked("gps", false);
+  }, [location.locating]);
   const error = route.error
     ? describeError(
         route.error,

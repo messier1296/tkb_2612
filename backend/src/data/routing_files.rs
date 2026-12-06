@@ -8,8 +8,6 @@
 //!
 //! 実装済みなのは `graph.bin`・`restrictions.bin`・`topology.bin`・`odindex.bin`（M1.1〜M1.4）と、
 //! 中間生成物 `graph_attrs.bin`（形式書16章）。残りは骨組みのまま（別の作業役が埋める）。
-// 骨組みの関数（accident_attrs・assignment・risk・alt）が残っている間は外せない
-#![allow(unused_variables)]
 
 use std::collections::BTreeMap;
 use std::path::Path;

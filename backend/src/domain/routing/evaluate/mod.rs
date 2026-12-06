@@ -40,6 +40,8 @@ use super::engine::RoutingEngine;
 
 /// within_detourの判定の許容（秒）。
 const DETOUR_EPSILON_S: f64 = 1e-6;
+/// `NavigationData::guidance` の要素数の上限（OpenAPI `GuidanceStep` と同じ）。
+pub const NAV_MAX_GUIDANCE_STEPS: usize = 14_999;
 
 /// 中間案と事故考慮経路の所要時間の差の下限（秒）。仮置き。docs/multi-route-design.md 4.1節
 pub const MIDDLE_MIN_TIME_GAP_S: f64 = 60.0;
@@ -664,6 +666,9 @@ fn check_navigation(id: &str, c: &EvaluatedRoute, nav: &NavigationData) -> Resul
     }
     if nav.guidance.is_empty() {
         return Err(format!("{id}: guidanceが空"));
+    }
+    if nav.guidance.len() > NAV_MAX_GUIDANCE_STEPS {
+        return Err(format!("{id}: 案内地点数が範囲外"));
     }
     let mut previous_at_m = 0.0;
     for (i, g) in nav.guidance.iter().enumerate() {

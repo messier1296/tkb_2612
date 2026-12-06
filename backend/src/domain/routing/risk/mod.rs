@@ -266,6 +266,11 @@ impl<'de> Deserialize<'de> for RiskParams {
         let raw = RiskParamsJson::deserialize(deserializer)?;
         let beta_cluster = raw.beta_cluster.unwrap_or_else(|| raw.beta.clone());
         if let Some(exposure) = &raw.car_exposure {
+            if raw.c != 1.0 {
+                return Err(D::Error::custom(
+                    "car_exposureと1以外のcは同時に指定できません",
+                ));
+            }
             exposure.validate().map_err(D::Error::custom)?;
         }
         Ok(RiskParams {

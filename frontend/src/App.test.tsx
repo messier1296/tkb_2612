@@ -691,4 +691,39 @@ describe("App result comparison and failures (frontend-spec 5, 10)", () => {
       await screen.findByText(/ログインの有効期限が切れた可能性があります/),
     ).toBeInTheDocument();
   });
+
+  it("keeps addresses, coordinates, and search state out of URL, sessionStorage, and non-allowlisted localStorage", async () => {
+    localStorage.clear();
+    sessionStorage.clear();
+    const user = await openConditions();
+    await user.click(screen.getByRole("radio", { name: "自転車" }));
+    await user.click(screen.getByRole("radio", { name: "手動" }));
+    fireEvent.change(screen.getByRole("slider", { name: "許容追加時間" }), {
+      target: { value: "5" },
+    });
+    await user.click(screen.getByRole("button", { name: "ルートを比較する" }));
+    await screen.findByRole("group", { name: "表示する経路" });
+
+    expect(window.location.search).toBe("");
+    expect(window.location.hash).toBe("");
+    expect(sessionStorage.length).toBe(0);
+
+    const allowlist = new Set([
+      "accilessnavi.detour-limit.v1",
+      "accilessnavi.voter-id.v1",
+      "accilessnavi.safety-reports.v2",
+    ]);
+    const keys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)!);
+    for (const key of keys) {
+      expect(allowlist.has(key)).toBe(true);
+      const value = localStorage.getItem(key) ?? "";
+      expect(value).not.toContain("東京");
+      expect(value).not.toContain("上野");
+      expect(value).not.toContain(String(DEMO_PLACES[0].lat));
+      expect(value).not.toContain(String(DEMO_PLACES[0].lon));
+      expect(value).not.toContain(String(DEMO_PLACES[1].lat));
+      expect(value).not.toContain(String(DEMO_PLACES[1].lon));
+      expect(value).not.toMatch(/35\.\d+|139\.\d+/);
+    }
+  });
 });

@@ -100,8 +100,11 @@ export function validateRouteResponse(
     response.middle_id !== null &&
     (!middle ||
       response.safest_id === null ||
+      !safest ||
       middle.id === response.fastest_id ||
-      middle.id === response.safest_id)
+      middle.id === response.safest_id ||
+      !(fastest.duration < middle.duration && middle.duration < safest.duration) ||
+      !(safest.weighted_risk < middle.weighted_risk && middle.weighted_risk < fastest.weighted_risk))
   )
     invalid();
   // behavior.md 4/8: the response states the limit it actually used.

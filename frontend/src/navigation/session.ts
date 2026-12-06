@@ -22,23 +22,8 @@ import {
 import { createScreenWakeLock, type ScreenWakeLock, type WakeLockApi } from "./wakeLock";
 import { createRouteGeometry, pointAtProgress, unprojectPoint } from "./geometry";
 import type { NavigationSelection } from "./preflight";
-
-export type NavigationKind = "device" | "simulation";
-export type NavPhase =
-  | "waiting"
-  | "tracking"
-  | "poor-accuracy"
-  | "matching-hold"
-  | "deviated"
-  | "paused"
-  | "arrived";
-export type PauseReason =
-  | "user"
-  | "hidden"
-  | "timer-gap"
-  | "sim-limit"
-  | "permission-denied"
-  | "map-unavailable";
+import type { NavigationKind, NavPhase, PauseReason } from "./types";
+export type { NavigationKind, NavPhase, PauseReason };
 
 export interface SimulationSettings {
   seed: number;

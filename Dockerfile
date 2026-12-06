@@ -49,6 +49,11 @@ COPY ${ACCIDENT_RELEASE:-backend/data/releases/__missing__} /release/
 RUN test -n "$ACCIDENT_RELEASE" \
     && test -f /release/accidents.csv.gz && test -f /release/metadata.json && test -f /release/syukujitsu.csv \
     || { echo "ACCIDENT_RELEASE に検証済みrelease（accidents.csv.gz・metadata.json・syukujitsu.csv）を指定してください" >&2; exit 1; } \
+    && if grep -Eq '"schema_version"[[:space:]]*:[[:space:]]*3([^0-9]|$)' /release/metadata.json; then \
+         for f in graph.bin restrictions.bin topology.bin odindex.bin accident_attrs.bin assignment.bin risk.bin alt.bin; do \
+           test -f "/release/$f" || { echo "schema 3 release に必須の $f がありません" >&2; exit 1; }; \
+         done; \
+       fi \
     && chmod -R a-w,a+rX /release
 
 # ---- 実行 ----

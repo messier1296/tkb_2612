@@ -266,3 +266,19 @@ pub fn build_router(state: AppState) -> Router {
         .layer(axum::middleware::from_fn(access_log::access_log))
         .with_state(state)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_route_timeouts_fit_within_180_seconds() {
+        let settings = ApiSettings::with_defaults(Vec::new(), PathBuf::new());
+        assert!(
+            settings.request_timeout + settings.route_transfer_timeout <= Duration::from_secs(180),
+            "request_timeout ({:?}) + route_transfer_timeout ({:?}) must be <= 180s",
+            settings.request_timeout,
+            settings.route_transfer_timeout,
+        );
+    }
+}
