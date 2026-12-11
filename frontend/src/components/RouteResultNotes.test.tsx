@@ -252,38 +252,28 @@ describe("RouteResultNotes", () => {
     );
   });
 
-  it("explains how the risk is estimated, adding the car and weather lines only when they apply", () => {
-    const result = createDemoRouteResponse(request);
-    result.effective_conditions = {
-      ...result.effective_conditions,
-      mode: "walk",
-      weather: "晴",
-    };
-    const { unmount } = render(<RouteResultNotes result={result} />);
-    let section = screen.getByRole("region", { name: "検索結果の説明" });
-    expect(section).toHaveTextContent("過去の事故を、起きた道路や交差点ごとに数えています。");
-    expect(section).not.toHaveTextContent("経路から72m以内");
-    expect(section).not.toHaveTextContent("絞っていません");
-    expect(section).not.toHaveTextContent("生活道路");
-    expect(section).not.toHaveTextContent("雨・霧・雪を指定したとき");
-    unmount();
-
-    result.effective_conditions = {
-      ...result.effective_conditions,
-      mode: "car",
-      weather: "雪",
-    };
-    section = renderNotes(result);
-    expect(section).toHaveTextContent("生活道路は交通量が少ないぶん");
-    expect(section).toHaveTextContent("雨・霧・雪を指定したときは");
+  it.each([
+    ["jp-risk-2", "時間帯や曜日を指定した場合は、全期間の事故履歴から場所ごとの傾向を推定し、道路の種類ごとの時間帯・曜日の傾向と深刻度を反映しています。", ""],
+    ["jp-risk-1", "", "雨・霧・雪を指定した場合は、同じ天候の事故をさらに重く数えます。"],
+  ])("shows the server's %s risk note verbatim", (_model, conditionNote, weatherNote) => {
+    const result = createDemoRouteResponse({ ...request, mode: "car", weather: "雨" });
+    result.risk_note =
+      "過去の事故に基づく推定指標です。事故を道路の区間や交差点に割り当て、道路の種類ごとの平均で偶然のばらつきを補正し、死者や負傷者の多い事故ほど重く数えています。" +
+      conditionNote +
+      "生活道路は交通量が少ないぶん件数が少なく出るため、重く数えています。" +
+      weatherNote +
+      "交通量や通行回数で補正した事故確率ではありません。";
+    const section = renderNotes(result);
+    const details = section.querySelector("details")!;
+    expect(within(details).getByText(result.risk_note)).toBeInTheDocument();
+    expect(section).not.toHaveTextContent("雨・霧・雪を指定したときは");
   });
 
-  it("does not show the developer-facing reason, risk note or risk per km", () => {
+  it("does not show the developer-facing reason or risk per km", () => {
     const result = createDemoRouteResponse(request);
     for (const candidate of result.candidates) candidate.risk_per_km = 456.789;
     const section = renderNotes(result);
     expect(within(section).queryByText(result.reason)).not.toBeInTheDocument();
-    expect(within(section).queryByText(result.risk_note)).not.toBeInTheDocument();
     expect(section).not.toHaveTextContent("456");
   });
 

@@ -109,6 +109,9 @@ fn empty_topology(graph: &Graph) -> Topology {
 
 fn base_params() -> RiskParams {
     RiskParams {
+        rules_version: "jp-risk-1".to_owned(),
+        condition_model: Default::default(),
+        weather_model: Default::default(),
         train_source_years: vec![2019, 2020],
         years: 1,
         c: 1.0,
@@ -1437,27 +1440,77 @@ fn auto_detour_reason_uses_the_auto_limit() {
 
 #[test]
 fn risk_note_has_the_new_sentences_in_order() {
-    let note = routing_risk_note(Mode::Car, None);
+    use accident_route_backend::contract::{ConditionFilter, Period};
+    use accident_route_backend::domain::routing::risk::{ConditionModel, WeatherModel};
+
+    let graph = GraphBuilder::new().build();
+    let topology = empty_topology(&graph);
+    let mut model = zero_risk(&graph, &topology);
+    let legacy_note = |mode, weather| {
+        routing_risk_note(
+            &model,
+            mode,
+            ConditionFilter {
+                weather,
+                ..Default::default()
+            },
+        )
+    };
+    let note = legacy_note(Mode::Car, None);
     let car = note.find("生活道路").expect("自動車の文");
     let tail = note.find("交通量や通行回数").expect("末尾の文");
     assert!(car < tail);
     assert!(!note.contains("雨・霧・雪を指定した場合"));
 
-    let note = routing_risk_note(Mode::Car, Some(Weather::Clear));
+    let note = legacy_note(Mode::Car, Some(Weather::Clear));
     assert!(!note.contains("雨・霧・雪を指定した場合"));
     for weather in [Weather::Rain, Weather::Fog, Weather::Snow] {
-        let note = routing_risk_note(Mode::Car, Some(weather));
+        let note = legacy_note(Mode::Car, Some(weather));
         let car = note.find("生活道路").expect("自動車の文");
         let weather_sentence = note.find("雨・霧・雪を指定した場合").expect("天候の文");
         let tail = note.find("交通量や通行回数").expect("末尾の文");
         assert!(car < weather_sentence && weather_sentence < tail);
     }
 
-    let note = routing_risk_note(Mode::Walk, Some(Weather::Rain));
+    let note = legacy_note(Mode::Walk, Some(Weather::Rain));
     assert!(!note.contains("生活道路"));
     let weather_sentence = note.find("雨・霧・雪を指定した場合").expect("天候の文");
     let tail = note.find("交通量や通行回数").expect("末尾の文");
     assert!(weather_sentence < tail);
+
+    model.params.rules_version = "jp-risk-2".to_owned();
+    model.params.condition_model.car = ConditionModel::AllScaled;
+    model.params.weather_model = WeatherModel::None;
+    let rain = ConditionFilter {
+        weather: Some(Weather::Rain),
+        ..Default::default()
+    };
+    let period_rain = ConditionFilter {
+        period: Some(Period::Daytime),
+        ..rain
+    };
+    let head = "過去の事故に基づく推定指標です。事故を道路の区間や交差点に割り当て、道路の種類ごとの平均で偶然のばらつきを補正し、死者や負傷者の多い事故ほど重く数えています。";
+    let conditions = "時間帯や曜日を指定した場合は、全期間の事故履歴から場所ごとの傾向を推定し、道路の種類ごとの時間帯・曜日の傾向と深刻度を反映しています。";
+    let car = "生活道路は交通量が少ないぶん件数が少なく出るため、重く数えています。";
+    let tail = "交通量や通行回数で補正した事故確率ではありません。";
+    assert_eq!(
+        routing_risk_note(&model, Mode::Car, period_rain),
+        format!("{head}{conditions}{car}{tail}")
+    );
+    assert_eq!(
+        routing_risk_note(&model, Mode::Car, rain),
+        format!("{head}{car}{tail}")
+    );
+    assert_eq!(
+        routing_risk_note(&model, Mode::Walk, period_rain),
+        format!("{head}{tail}")
+    );
+    model.params.weather_model = WeatherModel::Standard;
+    model.params.weather_multiplier.rain = 1.0;
+    assert_eq!(
+        routing_risk_note(&model, Mode::Car, rain),
+        format!("{head}{car}{tail}")
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

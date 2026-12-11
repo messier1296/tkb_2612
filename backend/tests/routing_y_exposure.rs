@@ -97,9 +97,9 @@ fn write_world(dir: &Path, graph: &Graph) {
     let mut csv = String::from(
         "lat,lon,modes,period,weather,day_type,deaths,injuries,source_year,date,hour,minute,daynight,accident_type,injury_a,injury_b,severity\n",
     );
-    for p in [p0, p1] {
+    for (p, period, weather, day) in [(p0, 0, 1, 0), (p1, 4, 3, 1)] {
         csv.push_str(&format!(
-            "{:.7},{:.7},7,0,1,0,0,1,2024,20240101,10,10,12,21,4,4,負傷\n",
+            "{:.7},{:.7},7,{period},{weather},{day},0,1,2024,20240101,10,10,12,21,4,4,負傷\n",
             p.lat, p.lon
         ));
     }
@@ -288,5 +288,57 @@ fn y_metrics_rejects_invalid_exposure_arguments() {
             stderr.contains(message),
             "{extra:?} のエラーに「{message}」がありません: {stderr}"
         );
+    }
+}
+
+#[test]
+fn y_metrics_filters_all_metrics_and_retains_assignment_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = graph();
+    write_world(dir.path(), &graph);
+    let routes = write_routes(dir.path(), &[route_line(&graph, "filtered", "car")]);
+    let out = dir.path().join("out.jsonl");
+    for (filter, n, weight) in [
+        (["4", "1", "3"], 1, 0.25),
+        (["4", "0", "3"], 0, 0.0),
+        (["0", "all", "all"], 1, 0.5),
+        (["all", "1", "all"], 1, 0.25),
+        (["all", "all", "1"], 1, 0.5),
+        (["all", "all", "all"], 2, 0.75),
+    ] {
+        let [period, day, weather] = filter;
+        let result = run(
+            dir.path(),
+            &routes,
+            &out,
+            &[
+                "--period",
+                period,
+                "--day-type",
+                day,
+                "--weather",
+                weather,
+                "--exposure-factors",
+                "motorway=1,arterial=1,local=1",
+            ],
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let records = read_records(&out);
+        let y = &records[0]["candidates"][0]["y"];
+        assert_eq!(y["y1"], n);
+        assert_eq!(y["y2"], n);
+        assert_eq!(y["y3"], weight);
+        assert_eq!(y["y1x"], f64::from(n));
+        assert_eq!(y["y2x"], f64::from(n));
+        assert_eq!(y["y3x"], weight);
+    }
+    for (flag, invalid) in [("--period", "5"), ("--day-type", "2"), ("--weather", "0")] {
+        let result = run(dir.path(), &routes, &out, &[flag, invalid]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(flag));
     }
 }

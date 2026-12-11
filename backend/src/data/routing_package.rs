@@ -561,6 +561,7 @@ fn inspect_routing_files(
 }
 
 /// `risk.bin` の `PARAMS` から `metadata.routing.risk` に写すキーだけを取り出す。
+/// モデルの版と計算設定は型付き PARAMS から写す。グラフの版は別に記録する。
 fn risk_metadata(summary: &RiskSummary) -> Result<Value, String> {
     let mut value = serde_json::to_value(&summary.params)
         .map_err(|e| format!("risk.binのPARAMSをJSONにできません: {e}"))?;

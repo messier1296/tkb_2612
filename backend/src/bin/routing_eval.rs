@@ -53,6 +53,7 @@
 //! `Landmarks::empty()`）、`--threads N`（既定4）、`--timeout-s S`（1件ごとの期限、既定35）、
 //! `--detour-min M`（既定10。ODの `detour_min` があればそちらを使う）、`--conditions random|all`
 //! （既定 `random`。ODのidと `--seed` から決まる乱数で条件を選ぶ）、`--seed S`（既定1）、
+//! 固定条件 `--period 0..4|all`・`--day-type 0|1|all`・`--weather 1..5|all`（`--conditions random` と併用不可）、
 //! `--rcsp-budget-ms MS`・`--larac-iterations N`・`--ellipse-node-limit N`・`--rcsp-label-limit N`
 //! （探索のパラメータ、既定は `SearchParams::DEFAULT`）、`--coords true|false`（候補の座標を出す、
 //! 既定false）、`--paths true|false`（候補の経路と道路種別ごとの長さを出す、既定false）、
@@ -88,6 +89,7 @@
 //! --routes <in.jsonl> --out <out.jsonl> --years 2024,2025`。任意：`--threads N`（既定4）、
 //! `--exposure-factors motorway=..,arterial=..,local=..`（道路区分の曝露の係数。3つとも必要）、
 //! `--exposure-clusters top_group|none`（既定 `top_group`。`--exposure-factors` と一緒にだけ使える）。
+//! 固定条件 `--period 0..4|all`・`--day-type 0|1|all`・`--weather 1..5|all` で評価年の事故を絞る。
 //! 入力の各候補に `y`（Y1・Y2・Y3・`length_m`）を足し、行の順を保って書く（形式書18.3節）。
 //! `--exposure-factors` があるときは、`y` に補正版の `y1x`・`y2x`・`y3x`（浮動小数）を足し、
 //! 使った係数の表を標準エラーに1行出す。係数がなければ今の出力のまま。
@@ -162,7 +164,7 @@ use accident_route_backend::domain::routing::search::{
 use accident_route_backend::domain::routing::snap::{OdIndex, SnapPoint, point_on_edge, snap};
 use accident_route_backend::domain::routing::topology::Topology;
 use accident_route_backend::domain::routing::{Landmarks, Restrictions, RoutingEngine};
-use accident_route_backend::domain::snapshot::AccidentSnapshot;
+use accident_route_backend::domain::snapshot::{AccidentColumns, AccidentSnapshot};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 
@@ -1881,6 +1883,37 @@ fn random_conditions(id: &str, seed: u64) -> ConditionFilter {
     }
 }
 
+fn condition_option<T>(
+    options: &Options,
+    name: &str,
+    from_code: impl Fn(u8) -> Option<T>,
+    range: &str,
+) -> Result<Option<T>, String> {
+    match options.0.get(name).map(String::as_str) {
+        None | Some("all") => Ok(None),
+        Some(value) => value
+            .parse::<u8>()
+            .ok()
+            .and_then(from_code)
+            .map(Some)
+            .ok_or_else(|| format!("--{name} は {range} または all です: {value}")),
+    }
+}
+
+fn fixed_conditions(options: &Options) -> Result<Option<ConditionFilter>, String> {
+    if !["period", "day-type", "weather"]
+        .iter()
+        .any(|name| options.0.contains_key(*name))
+    {
+        return Ok(None);
+    }
+    Ok(Some(ConditionFilter {
+        period: condition_option(options, "period", Period::from_code, "0..4")?,
+        day_type: condition_option(options, "day-type", DayType::from_code, "0..1")?,
+        weather: condition_option(options, "weather", Weather::from_code, "1..5")?,
+    }))
+}
+
 /// 記録に書く条件（日本語のラベル。指定なしは null）。
 fn conditions_json(filter: ConditionFilter) -> Value {
     json!({
@@ -2006,7 +2039,7 @@ struct RouteRunner<'a> {
     timeout: Duration,
     coords: bool,
     paths: bool,
-    random_conditions: bool,
+    fixed_conditions: Option<ConditionFilter>,
     objective: SearchObjective,
     risk_variant: RiskVariant,
     seed: u64,
@@ -2021,11 +2054,9 @@ impl RouteRunner<'_> {
         let mode = od.mode;
         let total_started = Instant::now();
         let detour_min = od.detour_min.unwrap_or(self.default_detour_min);
-        let filter = if self.random_conditions {
-            random_conditions(&od.id, self.seed)
-        } else {
-            ConditionFilter::default()
-        };
+        let filter = self
+            .fixed_conditions
+            .unwrap_or_else(|| random_conditions(&od.id, self.seed));
         let mut rec = serde_json::Map::new();
         rec.insert("id".into(), json!(od.id));
         rec.insert("mode".into(), json!(mode.as_str()));
@@ -2260,17 +2291,15 @@ fn route_batch(options: &Options) -> Result<(), String> {
             "--risk-variant は standard・no-eb・edge-severity・expected-count のどれかです: {risk_variant_value}"
         )
     })?;
-    let random_conditions = match options
-        .0
-        .get("conditions")
-        .map(String::as_str)
-        .unwrap_or("random")
-    {
-        "random" => true,
-        "all" => false,
-        value => {
-            return Err(format!("--conditions は random か all です: {value}"));
+    let fixed = fixed_conditions(options)?;
+    let fixed_conditions = match options.0.get("conditions").map(String::as_str) {
+        Some("random") if fixed.is_some() => {
+            return Err("--conditions random と固定条件は併用できません".to_owned());
         }
+        Some("random") => None,
+        Some("all") => Some(fixed.unwrap_or_default()),
+        None => fixed,
+        Some(value) => return Err(format!("--conditions は random か all です: {value}")),
     };
     if threads == 0 {
         return Err("--threads は1以上です".to_owned());
@@ -2364,6 +2393,7 @@ fn route_batch(options: &Options) -> Result<(), String> {
     let mut components: [Option<Components>; 3] = [None, None, None];
     for mode in Mode::ALL {
         if ods.iter().any(|od| od.mode == mode) {
+            risk.validate_variant(mode, risk_variant)?;
             automata[mode_slot(mode)] = Some(TurnAutomaton::build(&data.restrictions, mode));
             components[mode_slot(mode)] = Some(Components::build(&data.graph, mode));
         }
@@ -2386,7 +2416,7 @@ fn route_batch(options: &Options) -> Result<(), String> {
         timeout: Duration::from_secs_f64(timeout_s),
         coords,
         paths,
-        random_conditions,
+        fixed_conditions,
         objective,
         risk_variant,
         seed,
@@ -3598,6 +3628,7 @@ fn y_metrics(options: &Options) -> Result<(), String> {
     let routes_path = options.0.get("routes").ok_or("--routes が必要です")?;
     let out_path = options.0.get("out").ok_or("--out が必要です")?;
     let years = parse_years(options.0.get("years").ok_or("--years が必要です")?)?;
+    let filter = fixed_conditions(options)?.unwrap_or_default();
     let threads: usize = number_option(options, "threads", Some(4))?;
     if threads == 0 {
         return Err("--threads は1以上です".to_owned());
@@ -3631,7 +3662,26 @@ fn y_metrics(options: &Options) -> Result<(), String> {
     report("assignment.binを読み、索引を作った");
     let gzip = std::fs::read(accidents_path)
         .map_err(|e| format!("{} を読めません: {e}", accidents_path.display()))?;
-    let columns = parse_accidents(&gzip).map_err(|e| e.to_string())?;
+    let mut columns = parse_accidents(&gzip).map_err(|e| e.to_string())?;
+    let matches = |columns: &AccidentColumns, i: usize| {
+        filter
+            .period
+            .is_none_or(|period| columns.period[i] == period.code())
+            && filter
+                .day_type
+                .is_none_or(|day| columns.day_type[i] == day.code())
+            && filter
+                .weather
+                .is_none_or(|weather| columns.weather[i] == weather.code())
+    };
+    // Keep accident IDs aligned with assignment.bin. Excluded rows cannot qualify for any mode.
+    if filter != ConditionFilter::default() {
+        for i in 0..columns.len() {
+            if !matches(&columns, i) {
+                columns.modes[i] = 0;
+            }
+        }
+    }
     let snapshot = AccidentSnapshot::new(columns);
     drop(gzip);
     report("accidents.csv.gzを読んだ");
@@ -3655,12 +3705,13 @@ fn y_metrics(options: &Options) -> Result<(), String> {
         );
     }
 
-    let assigns = Y2Assignments::build(
+    let assigns = Y2Assignments::build_selected(
         &data.graph,
         &data.topology,
         &data.odindex,
         &snapshot,
         &years,
+        |i| matches(columns, i),
     );
     report("Y2の割り当てを作った");
     eprintln!(

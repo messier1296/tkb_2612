@@ -21,7 +21,7 @@ export interface paths {
          *     Content-Type不正・JSON不正・値不正は外部呼出し前に400。
          *     unknownキーは無視。hour/period整合と距離等の相関制約はbehavior.mdを参照。
          *     出発日時は受け取らない。period/day_type/weatherの自動値は/api/conditionsで得る。
-         *     天候は事故を除外せず、一致事故をweather_matchで別集計し、スコアで重く数える。
+         *     天候は事故を除外せず、一致事故をweather_matchで別集計する。schema 3のjp-risk-2では天候でスコアを補正しない。jp-risk-1とschema 2の天候補正はweighted_riskを参照。
          *     全候補で該当事故が0件でも条件を解除しない。その場合、新方式は推定リスクでsafest_idを選び、旧方式（schema 2）はnullを返す。
          *     navigationはfastest_id、nullでないsafest_id、nullでないmiddle_idの候補だけに含め、未選定はnull。
          *     同一選定IDでは1個を共用する。新方式（schema 3）は外部の経路提供元を呼ばない。
@@ -527,9 +527,11 @@ export interface components {
             weather_match: components["schemas"]["WeatherMatch"] | null;
             /**
              * @description 経路の推定リスク、小数2桁に丸め。候補の選定に使用。
-             *     新方式：経路の辺と交差点のモデルの値の和（道路種別ごとの平均で補正した期待件数×深刻度。
-             *     自動車は道路区分ごとの曝露の係数（car_exposure。ない release では生活道路の係数c）を含み、
-             *     雨・霧・雪の指定時は同じ天候の事故の割合に応じた倍率を含む）。
+             *     schema 3：経路の辺と交差点のモデルの値の和。
+             *     jp-risk-2は全時間帯・全曜日の履歴を使う経験ベイズの期待件数に、道路・交差点種別の時間帯・曜日の構成比とセル別深刻度を反映する。
+             *     天候補正倍率は常に1.0で、一致事故はweather_matchで別集計する。
+             *     jp-risk-1は選択セル内で期待件数を推定し、指定した雨・霧・雪の実効倍率が1より大きい場合は天候別期待件数に応じて加算する。
+             *     自動車は道路区分ごとの曝露の係数（car_exposure。ない release では生活道路の係数c）を含む。
              *     集合Bが空でも正になり得る。帰属不明の事故は含めない（behavior.md 7章）。
              *     旧方式：Σ exp(-d²/(2·24²)) × 天候倍率 × (10×死者+負傷者)。
              *     天候倍率は指定天候が雨で一致なら2、霧/雪で一致なら4、それ以外1。
@@ -606,7 +608,12 @@ export interface components {
             /** @description 集計・選定・ナビデータ構築時間（新方式は経路探索を含む。旧方式は候補取得後から）、ミリ秒、小数2桁。外部通信と転送を除く。 */
             aggregation_ms: number;
             data_years: components["schemas"]["Years"];
-            /** @description 推定指標の説明と、交通量や通行回数で補正した事故確率ではない旨。文面はbehavior.md 8章 */
+            /**
+             * @description 読み込んだモデルと有効な検索条件に対応する推定指標の説明。画面は応答文をそのまま表示する。
+             *     schema 3のjp-risk-2では時間帯または曜日の指定時に全条件履歴と種別の傾向・深刻度の補足が入り、天候重み付け文は入らない。
+             *     jp-risk-1では指定天候の実効倍率が1より大きい場合に天候重み付け文が入る。schema 2では72m回廊と距離重みを説明する。
+             *     各方式の文面と連結順はbehavior.md 8章。
+             */
             risk_note: string;
         };
         GeocodeResult: {

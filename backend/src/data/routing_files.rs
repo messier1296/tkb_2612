@@ -1199,7 +1199,7 @@ pub fn decode_risk(bytes: &[u8]) -> Result<Decoded<RiskModel>, LoadError> {
     )?;
     let raw_params = file.json(PARAMS_SECTION)?;
     let params: RiskParams = serde_json::from_value(raw_params.clone())
-        .map_err(|_| invalid("risk.binのPARAMSがリスクの形として読めない"))?;
+        .map_err(|error| invalid(format!("risk.binのPARAMSが不正です: {error}")))?;
     let edge_k = file.require("EDGEK")?.u8s()?;
     let cluster_j = file.require("CLUSJ")?.u8s()?;
     let k_section = file.require("KTAB")?;
@@ -2121,6 +2121,9 @@ mod tests {
         };
         RiskModel {
             params: RiskParams {
+                rules_version: "jp-risk-1".to_owned(),
+                condition_model: Default::default(),
+                weather_model: Default::default(),
                 train_source_years: vec![2019, 2020, 2021, 2022],
                 years: 4,
                 c: 1.5,

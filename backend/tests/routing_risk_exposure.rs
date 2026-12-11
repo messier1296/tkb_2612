@@ -634,6 +634,9 @@ fn default_fit_does_not_write_car_exposure() {
 
 fn params_value() -> Value {
     let params = RiskParams {
+        rules_version: "jp-risk-1".to_owned(),
+        condition_model: Default::default(),
+        weather_model: Default::default(),
         train_source_years: vec![2020],
         years: 1,
         c: 1.0,
@@ -776,6 +779,9 @@ fn car_exposure_extra_keys_survive_encode_and_decode() {
 
 fn base_params() -> RiskParams {
     RiskParams {
+        rules_version: "jp-risk-1".to_owned(),
+        condition_model: Default::default(),
+        weather_model: Default::default(),
         train_source_years: vec![2020],
         years: 1,
         c: 1.0,
@@ -1058,6 +1064,15 @@ fn engine_scales_car_edges_by_group_and_keeps_other_modes() {
 
 #[test]
 fn engine_scales_clusters_for_top_group_only() {
+    use accident_route_backend::domain::routing::risk::ConditionModel;
+
+    assert_cluster_exposure(ConditionModel::Standard);
+    assert_cluster_exposure(ConditionModel::AllScaled);
+}
+
+fn assert_cluster_exposure(
+    condition_model: accident_route_backend::domain::routing::risk::ConditionModel,
+) {
     let cluster_j = vec![1_u8, 17, 49];
     let factors = [0.27, 1.0, 13.5];
     let graph = simple_graph(1);
@@ -1075,6 +1090,9 @@ fn engine_scales_clusters_for_top_group_only() {
         cluster_j,
         Some(exposure_for("factors", "none", factors)),
     );
+    for model in [&mut plain, &mut top_group, &mut no_clusters] {
+        model.params.condition_model.car = condition_model;
+    }
     for mode in Mode::ALL {
         for &j in &[1_u8, 17, 49] {
             fill_j(&mut plain, mode, j, cluster_coef);

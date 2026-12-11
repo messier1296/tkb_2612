@@ -848,3 +848,113 @@ fn inherited_fit_falls_back_to_a_parent_when_the_reference_lacks_the_kind() {
     assert!(entry["w"].as_f64().is_some());
     assert_eq!(entry["w_source"], "inherited-parent");
 }
+
+#[test]
+fn legacy_binary_can_be_refit_decoded_and_inherited_again() {
+    use accident_route_backend::data::binfile::{BinFile, BinFileWriter, PARAMS_SECTION};
+    use accident_route_backend::domain::routing::risk::{ConditionModel, WeatherModel};
+
+    let fixture = inherited_fixture();
+    let baseline = run_output(&fixture, &[2020], Some(2021), None);
+    assert_eq!(baseline.audit["rules_version"], "jp-risk-2");
+    assert_eq!(baseline.audit["weather_model"], "none");
+    let deps: Deps = required_deps("risk.bin")
+        .iter()
+        .map(|key| ((*key).to_owned(), "0".repeat(64)))
+        .collect();
+    let bytes = encode_risk(&baseline.model, &deps);
+    let file = BinFile::parse(&bytes).unwrap();
+    let mut params = file.json(PARAMS_SECTION).unwrap();
+    let object = params.as_object_mut().unwrap();
+    object.remove("condition_model");
+    object.remove("weather_model");
+    params["rules_version"] = "jp-risk-1".into();
+    params["beta"] = serde_json::json!({"walk": 0.2, "bike": 0.3, "car": 0.4});
+    params["beta_cluster"] = serde_json::json!({"walk": 0.5, "bike": 0.6, "car": 0.7});
+    let replace_params = |params: &serde_json::Value| {
+        let mut writer = BinFileWriter::new(file.magic(), file.format_version());
+        for name in file.section_counts().keys() {
+            if name == PARAMS_SECTION {
+                writer.add_json(name, params);
+            } else {
+                let section = file.section(name).unwrap();
+                writer.add_section(
+                    name,
+                    section.elem_size,
+                    section.count,
+                    section.bytes.to_vec(),
+                );
+            }
+        }
+        writer.finish()
+    };
+    let legacy = decode_risk(&replace_params(&params)).unwrap().value;
+    let current = file.json(PARAMS_SECTION).unwrap();
+    for key in ["condition_model", "weather_model", "beta"] {
+        let mut invalid = current.clone();
+        invalid.as_object_mut().unwrap().remove(key);
+        let error = decode_risk(&replace_params(&invalid)).unwrap_err();
+        assert!(error.to_string().contains(key), "{error}");
+    }
+    let mut invalid = current;
+    invalid["condition_model"]["bike"] = "unknown".into();
+    assert!(decode_risk(&replace_params(&invalid)).is_err());
+    assert_eq!(legacy.params.rules_version, "jp-risk-1");
+    assert_eq!(legacy.params.condition_model.car, ConditionModel::Standard);
+    assert_eq!(legacy.params.weather_model, WeatherModel::Standard);
+
+    let round_trip = |source: &_, label: &str| {
+        let inherited = InheritedFit::from_model(source, serde_json::json!(label)).unwrap();
+        let fitted = run_output(&fixture, &[2020], None, Some(inherited));
+        assert_eq!(fitted.audit["rules_version"], "jp-risk-2");
+        let decoded = decode_risk(&encode_risk(&fitted.model, &deps))
+            .unwrap()
+            .value;
+        assert_eq!(decoded.params.rules_version, "jp-risk-2");
+        assert_eq!(decoded.params.weather_model, WeatherModel::None);
+        assert_eq!(
+            serde_json::to_value(&decoded.params.weather_multiplier).unwrap(),
+            serde_json::json!({"rain": 1.0, "fog": 1.0, "snow": 1.0})
+        );
+        assert_eq!(decoded.params.beta, source.params.beta);
+        assert_eq!(decoded.params.beta_cluster, source.params.beta_cluster);
+        for mode in Mode::ALL {
+            assert_eq!(
+                *decoded.params.condition_model.get(mode),
+                ConditionModel::AllScaled
+            );
+        }
+        decoded
+    };
+    let fitted = round_trip(&legacy, "legacy");
+    let refitted = round_trip(&fitted, "current");
+    for mode in Mode::ALL {
+        for section in ["edges", "clusters"] {
+            let source = kind_entries(&legacy.params.fit, section, mode);
+            assert!(!source.is_empty());
+            for (kind, entry) in source {
+                let expected = entry["w"].as_f64().unwrap();
+                for model in [&fitted, &refitted] {
+                    let actual = kind_entries(&model.params.fit, section, mode)[kind]["w"]
+                        .as_f64()
+                        .unwrap();
+                    assert_relative(actual, expected, "inherited W");
+                }
+            }
+        }
+    }
+
+    // The nationwide historical artifact is workspace data and may be absent in CI.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../data/work/M5/risk/fit22-s3.5.bin");
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let historical = decode_risk(&bytes).unwrap().value;
+            assert_eq!(historical.params.rules_version, "jp-risk-1");
+            let fitted = round_trip(&historical, "fit22-s3.5.bin");
+            round_trip(&fitted, "refit from fit22-s3.5.bin");
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("{error}"),
+    }
+}

@@ -212,12 +212,43 @@ impl CarExposure {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConditionModel {
+    #[default]
+    Standard,
+    AllScaled,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeatherModel {
+    #[default]
+    Standard,
+    None,
+}
+
+pub const LEGACY_RISK_RULES_VERSION: &str = "jp-risk-1";
+pub const RISK_RULES_VERSION: &str = "jp-risk-2";
+
+fn legacy_risk_rules_version() -> String {
+    LEGACY_RISK_RULES_VERSION.to_owned()
+}
+
+// These keys may be absent in legacy files, but an explicit null is invalid.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 /// `risk.bin` の `PARAMS`（形式書14.4節）。
 ///
 /// `beta_cluster` は古いJSONにないことがあるので、`beta` と同じ値で補う
 /// （`#[serde(default)]` で0にしない）。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RiskParams {
+    pub rules_version: String,
+    pub condition_model: PerMode<ConditionModel>,
+    pub weather_model: WeatherModel,
     /// 学習に使ったsource_yearの昇順。
     pub train_source_years: Vec<u16>,
     /// T（学習年数）。
@@ -248,6 +279,12 @@ pub struct RiskParams {
 /// `RiskParams` のJSONを読むための補助。`beta_cluster` の欠落を `beta` で補う。
 #[derive(Deserialize)]
 struct RiskParamsJson {
+    #[serde(default = "legacy_risk_rules_version")]
+    rules_version: String,
+    #[serde(default, deserialize_with = "present")]
+    condition_model: Option<PerMode<ConditionModel>>,
+    #[serde(default, deserialize_with = "present")]
+    weather_model: Option<WeatherModel>,
     train_source_years: Vec<u16>,
     years: u32,
     c: f64,
@@ -281,7 +318,27 @@ impl<'de> Deserialize<'de> for RiskParams {
             }
             exposure.validate().map_err(D::Error::custom)?;
         }
+        let (condition_model, weather_model) = match raw.rules_version.as_str() {
+            LEGACY_RISK_RULES_VERSION => (
+                raw.condition_model.unwrap_or_default(),
+                raw.weather_model.unwrap_or_default(),
+            ),
+            RISK_RULES_VERSION => (
+                raw.condition_model
+                    .ok_or_else(|| D::Error::missing_field("condition_model"))?,
+                raw.weather_model
+                    .ok_or_else(|| D::Error::missing_field("weather_model"))?,
+            ),
+            version => {
+                return Err(D::Error::custom(format!(
+                    "不明な risk rules_version: {version}"
+                )));
+            }
+        };
         Ok(RiskParams {
+            rules_version: raw.rules_version,
+            condition_model,
+            weather_model,
             train_source_years: raw.train_source_years,
             years: raw.years,
             c: raw.c,
@@ -311,6 +368,48 @@ pub struct RiskModel {
     pub k_table: Vec<CoefRecord>,
     /// `JTAB`：交差点の係数。添字は `(m×256 + j)×10 + cell`。長さ `TABLE_LEN`。
     pub j_table: Vec<CoefRecord>,
+}
+
+impl RiskModel {
+    pub fn validate_variant(&self, mode: Mode, variant: RiskVariant) -> Result<(), String> {
+        if *self.params.condition_model.get(mode) == ConditionModel::AllScaled
+            && matches!(
+                variant,
+                RiskVariant::NoEmpiricalBayes | RiskVariant::EdgeSeverity
+            )
+        {
+            return Err(format!(
+                "condition_model=all_scaled ({}) は --risk-variant {} と併用できません",
+                mode.as_str(),
+                variant.as_str()
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn uses_all_scaled_for_conditions(&self, mode: Mode, filter: ConditionFilter) -> bool {
+        *self.params.condition_model.get(mode) == ConditionModel::AllScaled
+            && (filter.period.is_some() || filter.day_type.is_some())
+    }
+
+    pub fn has_effective_weather_multiplier(&self, weather: Option<Weather>) -> bool {
+        self.weather_term(weather).is_some()
+    }
+
+    fn weather_term(&self, weather: Option<Weather>) -> Option<(u8, f64)> {
+        if self.params.weather_model == WeatherModel::None {
+            return None;
+        }
+        let weather = weather?;
+        let multipliers = &self.params.weather_multiplier;
+        let multiplier = match weather {
+            Weather::Rain => multipliers.rain,
+            Weather::Fog => multipliers.fog,
+            Weather::Snow => multipliers.snow,
+            Weather::Clear | Weather::Cloudy => return None,
+        };
+        (multiplier > 1.0).then_some((weather.code(), multiplier))
+    }
 }
 
 /// 手段の添字（0：walk、1：bike、2：car。`KTAB` の m）。
@@ -437,6 +536,8 @@ pub struct RiskView<'a> {
     train_years: HashSet<u16>,
     /// 雨・霧・雪のときの（天候コード、倍率M）。それ以外は `None`。
     weather_term: Option<(u8, f64)>,
+    weather: Option<Weather>,
+    all_scaled: bool,
     /// 評価用の計算の切り替え（既定は [`RiskVariant::Standard`]）。
     variant: RiskVariant,
     /// `car_exposure` のgroupごとの係数（既定1.0）。
@@ -472,16 +573,7 @@ impl<'a> RiskView<'a> {
                 cells.push(cell);
             }
         }
-        let weather_term = match filter.weather {
-            Some(Weather::Rain) => {
-                Some((Weather::Rain.code(), model.params.weather_multiplier.rain))
-            }
-            Some(Weather::Fog) => Some((Weather::Fog.code(), model.params.weather_multiplier.fog)),
-            Some(Weather::Snow) => {
-                Some((Weather::Snow.code(), model.params.weather_multiplier.snow))
-            }
-            Some(Weather::Clear | Weather::Cloudy) | None => None,
-        };
+        let weather_term = model.weather_term(filter.weather);
         Self {
             model,
             graph,
@@ -493,6 +585,8 @@ impl<'a> RiskView<'a> {
             cell_included,
             train_years: model.params.train_source_years.iter().copied().collect(),
             weather_term,
+            weather: filter.weather,
+            all_scaled: *model.params.condition_model.get(mode) == ConditionModel::AllScaled,
             variant: RiskVariant::Standard,
             car_factors: model
                 .params
@@ -506,11 +600,23 @@ impl<'a> RiskView<'a> {
 
     /// 評価用の計算を切り替えた `RiskView` を返す。キャッシュは空にしてから使う。
     /// [`RiskVariant::Standard`] は [`RiskView::new`] と同じ計算になる。
-    pub fn with_variant(mut self, variant: RiskVariant) -> Self {
+    /// モデルと併用できない variant では panic する。外部入力には [`Self::try_with_variant`] を使う。
+    pub fn with_variant(self, variant: RiskVariant) -> Self {
+        self.try_with_variant(variant)
+            .expect("risk variant incompatible with model")
+    }
+
+    pub fn try_with_variant(mut self, variant: RiskVariant) -> Result<Self, String> {
+        self.model.validate_variant(self.mode, variant)?;
+        if variant == RiskVariant::ExpectedCount {
+            self.weather_term = None;
+        } else {
+            self.weather_term = self.model.weather_term(self.weather);
+        }
         self.variant = variant;
         self.edge_cache.clear();
         self.cluster_cache.clear();
-        self
+        Ok(self)
     }
 
     /// この `RiskView` が参照しているグラフ。
@@ -550,11 +656,9 @@ impl<'a> RiskView<'a> {
             EDGE_K_SIDEWALK => self.sidewalk_partial_risk(e, from_dm, to_dm),
             _ => {
                 let observed = self.edge_weights(e, from_dm, to_dm);
-                let sums = self.coef_sums(&self.model.k_table, k);
-                let a = self.coefficient_a(&self.model.k_table, k);
                 let beta = *self.model.params.beta.get(self.mode);
                 let travelled_m = f64::from(to_dm - from_dm) / 10.0;
-                let risk = self.risk_value(sums, travelled_m, observed, a, beta);
+                let risk = self.kind_risk(&self.model.k_table, k, travelled_m, observed, beta);
                 self.c_factor(k) * risk
             }
         }
@@ -581,7 +685,7 @@ impl<'a> RiskView<'a> {
         }
         let cell =
             usize::from(columns.period[accident]) * 2 + usize::from(columns.day_type[accident]);
-        if !self.cell_included.get(cell).copied().unwrap_or(false) {
+        if cell >= CELL_COUNT || (!self.all_scaled && !self.cell_included[cell]) {
             return false;
         }
         self.train_years.contains(&columns.source_year[accident])
@@ -649,6 +753,65 @@ impl<'a> RiskView<'a> {
             }
         }
         observed
+    }
+
+    fn kind_risk(
+        &self,
+        table: &[CoefRecord],
+        kind: u8,
+        exposure: f64,
+        observed: Observed,
+        beta: f64,
+    ) -> f64 {
+        let a = self.coefficient_a(table, kind);
+        if !self.all_scaled {
+            return self.risk_value(self.coef_sums(table, kind), exposure, observed, a, beta);
+        }
+
+        let base = table_index(self.mode, kind, 0);
+        let coefs = &table[base..base + CELL_COUNT];
+        let r_all: f64 = coefs.iter().map(|coef| coef.r).sum();
+        if r_all == 0.0 {
+            return 0.0;
+        }
+        let eb = |rate: f64, shrinkage: f64, weight: f64| {
+            let t_rate = f64::from(self.model.params.years) * rate;
+            let denominator = t_rate + shrinkage;
+            let w = if denominator == 0.0 {
+                0.0
+            } else {
+                t_rate / denominator
+            };
+            (1.0 - w) * (t_rate * exposure) + w * weight
+        };
+        let count = eb(r_all, a, observed.weight);
+        if self.variant == RiskVariant::ExpectedCount {
+            let selected_rate: f64 = self.cells.iter().map(|&cell| coefs[cell].r).sum();
+            return count * (selected_rate / r_all);
+        }
+
+        let selected_severity_rate: f64 = self
+            .cells
+            .iter()
+            .map(|&cell| coefs[cell].r * coefs[cell].s)
+            .sum();
+        let mut risk = count * (selected_severity_rate / r_all);
+        if let Some((weather, multiplier)) = self.weather_term {
+            let weather_rate =
+                |coef: &CoefRecord| coef.r * f64::from(coef.rho[usize::from(weather) - 1]);
+            let r_weather: f64 = coefs.iter().map(weather_rate).sum();
+            if r_weather > 0.0 {
+                let selected_weather_severity: f64 = self
+                    .cells
+                    .iter()
+                    .map(|&cell| weather_rate(&coefs[cell]) * coefs[cell].s)
+                    .sum();
+                risk += (multiplier - 1.0)
+                    * eb(r_weather, beta, observed.weight_weather)
+                    * (selected_weather_severity / r_weather);
+            }
+        }
+        risk
     }
 
     /// `Cset` のセルについて係数表の行を足す。
@@ -787,10 +950,14 @@ impl<'a> RiskView<'a> {
             _ => {
                 let length = self.graph.edge(e).length_dm;
                 let observed = self.edge_weights(e, 0, length);
-                let sums = self.coef_sums(&self.model.k_table, k);
-                let a = self.coefficient_a(&self.model.k_table, k);
                 let beta = *self.model.params.beta.get(self.mode);
-                let risk = self.risk_value(sums, f64::from(length) / 10.0, observed, a, beta);
+                let risk = self.kind_risk(
+                    &self.model.k_table,
+                    k,
+                    f64::from(length) / 10.0,
+                    observed,
+                    beta,
+                );
                 self.c_factor(k) * risk
             }
         }
@@ -838,10 +1005,8 @@ impl<'a> RiskView<'a> {
     fn compute_cluster_risk(&self, c: ClusterId) -> f64 {
         let j = self.model.cluster_j[c as usize];
         let observed = self.cluster_weights(c);
-        let sums = self.coef_sums(&self.model.j_table, j);
-        let a = self.coefficient_a(&self.model.j_table, j);
         let beta = *self.model.params.beta_cluster.get(self.mode);
-        let risk = self.risk_value(sums, 1.0, observed, a, beta);
+        let risk = self.kind_risk(&self.model.j_table, j, 1.0, observed, beta);
         self.cluster_factor(j) * risk
     }
 }

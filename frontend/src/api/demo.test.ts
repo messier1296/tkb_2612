@@ -67,3 +67,25 @@ describe("デモの許容時間", () => {
     ]);
   });
 });
+
+describe("デモの risk_note", () => {
+  const base =
+    "過去の事故に基づく推定指標です。事故を道路の区間や交差点に割り当て、道路の種類ごとの平均で偶然のばらつきを補正し、死者や負傷者の多い事故ほど重く数えています。";
+  const conditions =
+    "時間帯や曜日を指定した場合は、全期間の事故履歴から場所ごとの傾向を推定し、道路の種類ごとの時間帯・曜日の傾向と深刻度を反映しています。";
+  const car =
+    "生活道路は交通量が少ないぶん件数が少なく出るため、重く数えています。";
+  const tail = "交通量や通行回数で補正した事故確率ではありません。";
+
+  it.each([
+    ["walk", "all", "all", base + tail],
+    ["bike", "昼", "all", base + conditions + tail],
+    ["walk", "all", "平日", base + conditions + tail],
+    ["car", "all", "all", base + car + tail],
+    ["car", "昼", "平日", base + conditions + car + tail],
+  ] as const)("手段=%s、時間帯=%s、曜日=%s、雨指定でモデルの説明を返す", (mode, period, day_type, note) => {
+    expect(
+      createDemoRouteResponse({ ...request, mode, period, day_type, weather: "雨" }).risk_note,
+    ).toBe(note);
+  });
+});

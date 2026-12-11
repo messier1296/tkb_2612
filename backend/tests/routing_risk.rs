@@ -31,6 +31,9 @@ use serde_json::json;
 
 fn base_params() -> RiskParams {
     RiskParams {
+        rules_version: "jp-risk-1".to_owned(),
+        condition_model: Default::default(),
+        weather_model: Default::default(),
         train_source_years: vec![2019, 2020, 2021, 2022],
         years: 2,
         c: 1.5,
@@ -502,60 +505,72 @@ fn splitting_an_edge_preserves_path_risk() {
     let split_paths = split_paths(&split_graph, first, second, split_e1, p);
     assert_eq!(original_paths.len(), split_paths.len());
 
-    for mode in Mode::ALL {
-        for weather in [
-            None,
-            Some(Weather::Clear),
-            Some(Weather::Rain),
-            Some(Weather::Snow),
-        ] {
-            for filter in [
-                ConditionFilter {
-                    period: None,
-                    day_type: None,
-                    weather,
-                },
-                ConditionFilter {
-                    period: Some(Period::Daytime),
-                    day_type: Some(DayType::Holiday),
-                    weather,
-                },
-                ConditionFilter {
-                    period: Some(Period::EarlyMorning),
-                    day_type: Some(DayType::Weekday),
-                    weather,
-                },
+    for condition_model in [
+        accident_route_backend::domain::routing::risk::ConditionModel::Standard,
+        accident_route_backend::domain::routing::risk::ConditionModel::AllScaled,
+    ] {
+        let mut split_model = split_model.clone();
+        original_model.params.condition_model = PerMode {
+            walk: condition_model,
+            bike: condition_model,
+            car: condition_model,
+        };
+        split_model.params.condition_model = original_model.params.condition_model.clone();
+        for mode in Mode::ALL {
+            for weather in [
+                None,
+                Some(Weather::Clear),
+                Some(Weather::Rain),
+                Some(Weather::Snow),
             ] {
-                for (case, (original_path, split_path)) in
-                    original_paths.iter().zip(split_paths.iter()).enumerate()
-                {
-                    let mut original_view = risk_view(
-                        &original_model,
-                        &original_graph,
-                        &original_topo,
-                        &original_index,
-                        &snap,
-                        mode,
-                        filter,
-                    );
-                    let mut split_view = risk_view(
-                        &split_model,
-                        &split_graph,
-                        &split_topo,
-                        &split_index,
-                        &snap,
-                        mode,
-                        filter,
-                    );
-                    let original_risk = path_risk(&mut original_view, original_path);
-                    let split_risk = path_risk(&mut split_view, split_path);
-                    assert_relative_close(
-                        split_risk,
-                        original_risk,
-                        &format!(
-                            "分割の不変性 mode={mode:?} weather={weather:?} filter={filter:?} case={case}"
-                        ),
-                    );
+                for filter in [
+                    ConditionFilter {
+                        period: None,
+                        day_type: None,
+                        weather,
+                    },
+                    ConditionFilter {
+                        period: Some(Period::Daytime),
+                        day_type: Some(DayType::Holiday),
+                        weather,
+                    },
+                    ConditionFilter {
+                        period: Some(Period::EarlyMorning),
+                        day_type: Some(DayType::Weekday),
+                        weather,
+                    },
+                ] {
+                    for (case, (original_path, split_path)) in
+                        original_paths.iter().zip(split_paths.iter()).enumerate()
+                    {
+                        let mut original_view = risk_view(
+                            &original_model,
+                            &original_graph,
+                            &original_topo,
+                            &original_index,
+                            &snap,
+                            mode,
+                            filter,
+                        );
+                        let mut split_view = risk_view(
+                            &split_model,
+                            &split_graph,
+                            &split_topo,
+                            &split_index,
+                            &snap,
+                            mode,
+                            filter,
+                        );
+                        let original_risk = path_risk(&mut original_view, original_path);
+                        let split_risk = path_risk(&mut split_view, split_path);
+                        assert_relative_close(
+                            split_risk,
+                            original_risk,
+                            &format!(
+                                "分割の不変性 mode={mode:?} weather={weather:?} filter={filter:?} case={case}"
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -758,4 +773,209 @@ fn cluster_entry_risk_is_positive_only_for_entering_dedges() {
     assert_eq!(cost.cluster_entry_risk_fx(bwd(edges[0])), 0);
     assert_eq!(cost.cluster_entry_risk_fx(fwd(edges[1])), 0);
     assert_eq!(cost.cluster_entry_risk_fx(fwd(edges[2])), 0);
+}
+
+#[test]
+fn risk_params_enforce_the_versioned_model_fields() {
+    use accident_route_backend::domain::routing::risk::{ConditionModel, WeatherModel};
+
+    let mut params = serde_json::to_value(base_params()).unwrap();
+    let object = params.as_object_mut().unwrap();
+    for key in [
+        "rules_version",
+        "condition_model",
+        "weather_model",
+        "beta_cluster",
+    ] {
+        object.remove(key);
+    }
+    let legacy: RiskParams = serde_json::from_value(params.clone()).unwrap();
+    assert_eq!(legacy.rules_version, "jp-risk-1");
+    assert_eq!(legacy.condition_model.walk, ConditionModel::Standard);
+    assert_eq!(legacy.weather_model, WeatherModel::Standard);
+    assert_eq!(legacy.beta, legacy.beta_cluster);
+
+    params["rules_version"] = "jp-risk-2".into();
+    assert!(serde_json::from_value::<RiskParams>(params.clone()).is_err());
+    params["condition_model"] = serde_json::json!({
+        "walk": "all_scaled", "bike": "standard", "car": "all_scaled",
+    });
+    assert!(serde_json::from_value::<RiskParams>(params.clone()).is_err());
+    params["weather_model"] = "none".into();
+    let current: RiskParams = serde_json::from_value(params.clone()).unwrap();
+    assert_eq!(current.condition_model.walk, ConditionModel::AllScaled);
+    assert_eq!(current.weather_model, WeatherModel::None);
+
+    for key in ["rules_version", "condition_model", "weather_model", "beta"] {
+        let mut invalid = params.clone();
+        invalid[key] = "unknown".into();
+        assert!(
+            serde_json::from_value::<RiskParams>(invalid).is_err(),
+            "{key}"
+        );
+    }
+    let mut missing = params.clone();
+    missing.as_object_mut().unwrap().remove("condition_model");
+    assert!(serde_json::from_value::<RiskParams>(missing).is_err());
+    params["condition_model"]["bike"] = "unknown".into();
+    assert!(serde_json::from_value::<RiskParams>(params).is_err());
+}
+
+#[test]
+fn all_scaled_allocates_total_eb_and_preserves_partial_risk() {
+    use accident_route_backend::domain::routing::risk::{
+        ConditionModel, RiskVariant, WeatherModel,
+    };
+
+    let (graph, topo, edges) = hand_graph();
+    let [road, sidewalk, _, zero_rate] = edges;
+    let mut specs = hand_specs(edges);
+    specs.extend([
+        AccidentSpec::on_edge(4, 4, 3, 0, 2020, road, 1000, 0.5, false),
+        AccidentSpec::on_edge(4, 4, 3, 0, 2020, zero_rate, 200, 0.5, false),
+    ]);
+    let snap = snapshot(&specs);
+    let index = accident_index(&specs, graph.edge_count(), 1);
+    let mut legacy = hand_model();
+    let k = legacy.edge_k[road as usize];
+    let j = legacy.cluster_j[0];
+    let rates = |cell| coef(0.01 * (cell + 1) as f64, (cell + 2) as f64, 0.3, [0.2; 5]);
+    fill_k(&mut legacy, Mode::Car, k, rates);
+    let zero_kind = legacy.edge_k[zero_rate as usize];
+    fill_k(&mut legacy, Mode::Car, zero_kind, |_| {
+        coef(0.0, 5.0, 0.3, [0.2; 5])
+    });
+    fill_j(&mut legacy, Mode::Car, j, rates);
+    let mut current = legacy.clone();
+    current.params.rules_version = "jp-risk-2".into();
+    current.params.condition_model.car = ConditionModel::AllScaled;
+    current.params.weather_model = WeatherModel::None;
+    let mut legacy_low_multiplier = legacy.clone();
+    legacy_low_multiplier.params.weather_multiplier.rain = 0.5;
+    let make_view =
+        |model, filter| risk_view(model, &graph, &topo, &index, &snap, Mode::Car, filter);
+    let all = ConditionFilter::default();
+    let mut view = make_view(&current, all);
+    let mut old = make_view(&legacy, all);
+    for (actual, expected) in [
+        (view.edge_risk(road), old.edge_risk(road)),
+        (view.edge_risk(sidewalk), old.edge_risk(sidewalk)),
+        (view.cluster_risk(0), old.cluster_risk(0)),
+    ] {
+        assert_relative_close(
+            actual,
+            expected,
+            "all ten cells agree with the legacy model",
+        );
+    }
+    let measure = |filter| {
+        let mut view = make_view(&current, filter);
+        [
+            view.edge_risk(road),
+            view.edge_risk(sidewalk),
+            view.cluster_risk(0),
+        ]
+    };
+    let measure_cell = |period, day_type| {
+        measure(ConditionFilter {
+            period: Some(period),
+            day_type: Some(day_type),
+            weather: None,
+        })
+    };
+    let period = Period::from_code(0).unwrap();
+    let by_period = measure(ConditionFilter {
+        period: Some(period),
+        ..all
+    });
+    let by_day = measure(ConditionFilter {
+        day_type: Some(DayType::Weekday),
+        ..all
+    });
+    for component in 0..3 {
+        let sum_two: f64 = DayType::ALL
+            .into_iter()
+            .map(|day| measure_cell(period, day)[component])
+            .sum();
+        assert_relative_close(by_period[component], sum_two, "two cells");
+        let sum_five: f64 = Period::ALL
+            .into_iter()
+            .map(|period| measure_cell(period, DayType::Weekday)[component])
+            .sum();
+        assert_relative_close(by_day[component], sum_five, "five cells");
+    }
+
+    let one = ConditionFilter {
+        period: Some(period),
+        day_type: Some(DayType::Weekday),
+        ..all
+    };
+    let mut view = make_view(&current, one);
+    let r_all = 0.55;
+    let weight = 2.0 * r_all / (2.0 * r_all + 0.3);
+    let observed: f64 = [0.6_f32, 0.4, 0.2, 0.9, 0.8, 0.5]
+        .into_iter()
+        .map(f64::from)
+        .sum();
+    let eb = (1.0 - weight) * 2.0 * 100.0 * r_all + weight * observed;
+    assert_relative_close(
+        view.edge_risk(road),
+        1.5 * eb * 0.02 / r_all,
+        "single-cell severity",
+    );
+    let eb_cluster = (1.0 - weight) * 2.0 * r_all + weight * (f64::from(0.7_f32) + 0.5);
+    assert_relative_close(
+        view.cluster_risk(0),
+        eb_cluster * 0.02 / r_all,
+        "unit cluster exposure",
+    );
+    assert_eq!(view.edge_risk(zero_rate), 0.0);
+    let left = view.partial_edge_risk(road, 0, 500);
+    let right = view.partial_edge_risk(road, 500, 1000);
+    let eb_left =
+        (1.0 - weight) * 2.0 * 50.0 * r_all + weight * (f64::from(0.4_f32) + f64::from(0.2_f32));
+    assert_relative_close(
+        left,
+        1.5 * eb_left * 0.02 / r_all,
+        "boundary belongs to the right",
+    );
+    assert_relative_close(
+        left + right,
+        view.edge_risk(road),
+        "boundary and terminal assignment",
+    );
+    let sidewalk_left = view.partial_edge_risk(sidewalk, 0, 200);
+    let sidewalk_right = view.partial_edge_risk(sidewalk, 200, 500);
+    assert_relative_close(
+        sidewalk_left + sidewalk_right,
+        view.edge_risk(sidewalk),
+        "sidewalk split",
+    );
+    assert_relative_close(
+        sidewalk_left,
+        view.edge_risk(road) * 0.2,
+        "parent risk density",
+    );
+
+    let rain = ConditionFilter {
+        weather: Some(Weather::Rain),
+        ..one
+    };
+    let mut rain_view = make_view(&current, rain);
+    assert_eq!(rain_view.edge_risk(road), view.edge_risk(road));
+    assert_eq!(rain_view.cluster_risk(0), view.cluster_risk(0));
+    let mut count = rain_view
+        .try_with_variant(RiskVariant::ExpectedCount)
+        .unwrap();
+    assert_relative_close(count.edge_risk(road), eb * 0.01 / r_all, "expected count");
+    assert_relative_close(
+        count.cluster_risk(0),
+        eb_cluster * 0.01 / r_all,
+        "cluster expected count",
+    );
+
+    let mut rain_view = make_view(&legacy_low_multiplier, rain);
+    let mut dry_view = make_view(&legacy_low_multiplier, one);
+    assert_eq!(rain_view.edge_risk(road), dry_view.edge_risk(road));
+    assert_eq!(rain_view.cluster_risk(0), dry_view.cluster_risk(0));
 }
