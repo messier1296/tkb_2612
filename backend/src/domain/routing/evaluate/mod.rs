@@ -12,9 +12,9 @@ use std::time::Instant;
 use crate::contract::engine::{MAX_ACCIDENT_POINTS, MAX_HIGH_RISK_SECTIONS};
 use crate::contract::geo::straight_distance_m;
 use crate::contract::{
-    AccidentPoint, AccidentTotals, CancelToken, EngineError, EvaluatedRoute, GuidanceStep,
-    HighRiskSegment, Interrupt, Maneuver, Mode, NavigationData, RouteEngine, RouteOutcome,
-    RouteQuery, RoutedPath, Weather,
+    AccidentPoint, AccidentTotals, CancelToken, ConditionFilter, EngineError, EvaluatedRoute,
+    GuidanceStep, HighRiskSegment, Interrupt, Maneuver, Mode, NavigationData, RouteEngine,
+    RouteOutcome, RouteQuery, RoutedPath,
 };
 use crate::domain::candidates::SINGLE_CANDIDATE_WARNING;
 use crate::domain::corridor::Subdivision;
@@ -25,8 +25,8 @@ use crate::domain::navigation::{
     HIGH_RISK_MIN_WEIGHT, display_sections_checked, navigation_data_checked, vertex_distances,
 };
 use crate::domain::rounding::{py_round, risk_reduction_percent};
-use crate::domain::routing::risk::RiskView;
 use crate::domain::routing::risk::arc_cost::{RiskArcCost, path_risk};
+use crate::domain::routing::risk::{RiskModel, RiskView};
 use crate::domain::routing::search::SearchContext;
 use crate::domain::routing::search::SearchStatus;
 use crate::domain::routing::search::candidates::same_route;
@@ -48,18 +48,22 @@ pub const MIDDLE_MIN_TIME_GAP_S: f64 = 60.0;
 /// 中間案の削減率が事故考慮経路の削減率に占める割合の下限。仮置き。docs/multi-route-design.md 4.1節
 pub const MIDDLE_MIN_REDUCTION_RATIO: f64 = 0.5;
 
-const RISK_NOTE_HEAD: &str = "過去の事故に基づく推定指標です。事故を道路の区間や交差点に割り当て、道路の種類ごとの平均で偶然のばらつきを補正しています。";
+const RISK_NOTE_HEAD: &str = "過去の事故に基づく推定指標です。事故を道路の区間や交差点に割り当て、道路の種類ごとの平均で偶然のばらつきを補正し、死者や負傷者の多い事故ほど重く数えています。";
+const RISK_NOTE_CONDITIONS: &str = "時間帯や曜日を指定した場合は、全期間の事故履歴から場所ごとの傾向を推定し、道路の種類ごとの時間帯・曜日の傾向と深刻度を反映しています。";
 const RISK_NOTE_CAR: &str = "生活道路は交通量が少ないぶん件数が少なく出るため、重く数えています。";
 const RISK_NOTE_WEATHER: &str = "雨・霧・雪を指定した場合は、同じ天候の事故をさらに重く数えます。";
 const RISK_NOTE_TAIL: &str = "交通量や通行回数で補正した事故確率ではありません。";
 
 /// 新方式の `risk_note`（behavior.md 8章「新方式（schema 3）での扱い」）。
-pub fn routing_risk_note(mode: Mode, weather: Option<Weather>) -> String {
+pub fn routing_risk_note(model: &RiskModel, mode: Mode, filter: ConditionFilter) -> String {
     let mut note = RISK_NOTE_HEAD.to_owned();
+    if model.uses_all_scaled_for_conditions(mode, filter) {
+        note.push_str(RISK_NOTE_CONDITIONS);
+    }
     if mode == Mode::Car {
         note.push_str(RISK_NOTE_CAR);
     }
-    if matches!(weather, Some(Weather::Rain | Weather::Fog | Weather::Snow)) {
+    if model.has_effective_weather_multiplier(filter.weather) {
         note.push_str(RISK_NOTE_WEATHER);
     }
     note.push_str(RISK_NOTE_TAIL);
@@ -543,7 +547,7 @@ pub fn evaluate_with_report(
         warnings,
         detour_limit_min,
         detour_limit_auto,
-        risk_note: routing_risk_note(mode, conditions.weather),
+        risk_note: routing_risk_note(&data.risk, mode, conditions),
         aggregation_ms,
     };
     Ok((

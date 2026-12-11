@@ -4,7 +4,7 @@
 //! - Y2：各事故を35m以内の最も近い車道の辺に割り当て、経路が通る辺に載る事故。
 //! - Y3：`assignment.bin` の辺・交差点の重みの和。
 //!
-//! 数える事故は、評価年（`--years`）に含まれ、その手段が関与したものだけ。条件では絞らない。
+//! 数える事故は、評価年（`--years`）に含まれ、その手段が関与したものだけ。固定条件を指定した評価では、さらにその条件で絞る。
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -143,13 +143,24 @@ impl Y2Assignments {
         snapshot: &AccidentSnapshot,
         years: &[u16],
     ) -> Y2Assignments {
+        Self::build_selected(graph, topology, index, snapshot, years, |_| true)
+    }
+
+    pub fn build_selected(
+        graph: &Graph,
+        topology: &Topology,
+        index: &OdIndex,
+        snapshot: &AccidentSnapshot,
+        years: &[u16],
+        included: impl Fn(usize) -> bool,
+    ) -> Y2Assignments {
         let columns = snapshot.columns();
         let mut targets = vec![None; snapshot.len()];
         let mut total = 0_usize;
         let mut assigned = 0_usize;
         let mut candidates = Vec::new();
         for (accident, (&lat, &lon)) in columns.lat.iter().zip(&columns.lon).enumerate() {
-            if !year_in(years, columns.source_year[accident]) {
+            if !year_in(years, columns.source_year[accident]) || !included(accident) {
                 continue;
             }
             total += 1;

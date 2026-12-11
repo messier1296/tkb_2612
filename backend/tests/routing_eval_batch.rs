@@ -172,6 +172,9 @@ fn write_route_world(dir: &Path) -> LatLon {
     let k = road_class_k(6, 1, true);
     let mut model = RiskModel {
         params: RiskParams {
+            rules_version: "jp-risk-1".to_owned(),
+            condition_model: Default::default(),
+            weather_model: Default::default(),
             train_source_years: vec![2024],
             years: 1,
             c: 1.0,
@@ -723,6 +726,48 @@ fn route_batch_writes_ok_records_with_legal_candidates() {
             .collect()
     };
     assert_eq!(strip(read_lines(&out2)), strip(rows));
+    let a = args(&out2, "false");
+    let mut fixed: Vec<&str> = a.iter().map(String::as_str).collect();
+    let conditions = fixed.iter().position(|&arg| arg == "--conditions").unwrap();
+    fixed.extend(["--period", "2", "--day-type", "1", "--weather", "3"]);
+    let conflicting = eval(&fixed);
+    assert!(!conflicting.status.success());
+    assert!(String::from_utf8_lossy(&conflicting.stderr).contains("--conditions random"));
+    fixed.drain(conditions..conditions + 2);
+    eval_ok(&fixed);
+    for row in read_lines(&out2) {
+        use accident_route_backend::contract::{DayType, Period, Weather};
+        assert_eq!(
+            row["conditions"],
+            json!({
+                "period": Period::from_code(2).unwrap().label(),
+                "day_type": DayType::from_code(1).unwrap().label(),
+                "weather": Weather::from_code(3).unwrap().label(),
+            })
+        );
+    }
+
+    let risk_path = dir.path().join(RISK_FILE);
+    let bytes = fs::read(&risk_path).unwrap();
+    let mut risk = accident_route_backend::data::routing_files::decode_risk(&bytes).unwrap();
+    use accident_route_backend::domain::routing::risk::{ConditionModel, WeatherModel};
+    risk.value.params.rules_version = "jp-risk-2".into();
+    risk.value.params.condition_model.car = ConditionModel::AllScaled;
+    risk.value.params.weather_model = WeatherModel::None;
+    fs::write(risk_path, encode_risk(&risk.value, &risk.deps)).unwrap();
+    for variant in ["no-eb", "edge-severity"] {
+        let mut unsupported = fixed.clone();
+        unsupported.extend(["--risk-variant", variant]);
+        let result = eval(&unsupported);
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("all_scaled") && stderr.contains(variant),
+            "{stderr}"
+        );
+    }
+    fixed.extend(["--risk-variant", "expected-count"]);
+    eval_ok(&fixed);
 }
 
 #[test]

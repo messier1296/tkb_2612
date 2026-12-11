@@ -25,8 +25,8 @@ use crate::domain::routing::graph::time::PerMode;
 use crate::domain::routing::prep::assign::is_road_edge;
 use crate::domain::routing::prep::attrs::GraphAttrs;
 use crate::domain::routing::risk::{
-    CELL_COUNT, CoefRecord, EDGE_K_NO_RISK, EDGE_K_SIDEWALK, RiskModel, RiskParams, TABLE_LEN,
-    branch_band, cluster_class_j, road_class_k, road_group, table_index,
+    CELL_COUNT, CoefRecord, EDGE_K_NO_RISK, EDGE_K_SIDEWALK, RISK_RULES_VERSION, RiskModel,
+    RiskParams, TABLE_LEN, branch_band, cluster_class_j, road_class_k, road_group, table_index,
 };
 use crate::domain::routing::topology::{Topology, cluster_flags};
 use crate::domain::snapshot::AccidentColumns;
@@ -263,24 +263,14 @@ impl KindStat {
 struct FitStat {
     train: f64,
     validate: f64,
-    /// 雨・霧・雪（天候コード3〜5）の学習年の重み。
-    train_weather: [f64; 3],
-    /// 雨・霧・雪の検証年の重み。
-    validate_weather: [f64; 3],
 }
 
 impl FitStat {
-    fn add(&mut self, validate: bool, weight: f64, weather: Option<usize>) {
+    fn add(&mut self, validate: bool, weight: f64) {
         if validate {
             self.validate += weight;
-            if let Some(w) = weather {
-                self.validate_weather[w] += weight;
-            }
         } else {
             self.train += weight;
-            if let Some(w) = weather {
-                self.train_weather[w] += weight;
-            }
         }
     }
 }
@@ -306,20 +296,6 @@ struct Row {
 impl Row {
     fn r_sum(&self) -> f64 {
         self.r.iter().sum()
-    }
-
-    /// 全セルで `r` により重み付けした天候 `weather`（0〜4）の割合。
-    fn rho_weighted(&self, weather: usize) -> f64 {
-        let r = self.r_sum();
-        if r == 0.0 {
-            return 0.0;
-        }
-        self.r
-            .iter()
-            .zip(&self.rho)
-            .map(|(&r, rho)| r * f64::from(rho[weather]))
-            .sum::<f64>()
-            / r
     }
 }
 
@@ -1120,124 +1096,6 @@ fn apply_inherited_weights(
     fits
 }
 
-/// 天候の候補の指数（x）から、β の候補（10^x）を作る。
-fn weather_grid(from: f64, to: f64) -> Vec<f64> {
-    let steps = ((to - from) / 0.25).round() as usize;
-    (0..=steps).map(|i| from + 0.25 * i as f64).collect()
-}
-
-/// 天候 `weather_index`（0〜2＝雨・霧・雪）の逸脱度。
-#[allow(clippy::too_many_arguments)]
-fn weather_deviance(
-    entries: &[FitEntry],
-    weather_index: usize,
-    zero_y_train: f64,
-    r_sum: f64,
-    rho: f64,
-    length_total: f64,
-    years: f64,
-    beta: f64,
-) -> Option<f64> {
-    let t_r_rho = years * r_sum * rho;
-    let denominator = t_r_rho + beta;
-    let w = if denominator > 0.0 {
-        t_r_rho / denominator
-    } else {
-        0.0
-    };
-    let with_validate_length: f64 = entries
-        .iter()
-        .filter(|e| e.stat.validate_weather[weather_index] > 0.0)
-        .map(|e| e.length)
-        .sum();
-    let zero_y_length = (length_total - with_validate_length).max(0.0);
-    let mut d = 2.0 * ((1.0 - w) * r_sum * rho * zero_y_length + w / years * zero_y_train);
-    for entry in entries {
-        let y = entry.stat.validate_weather[weather_index];
-        if y <= 0.0 {
-            continue;
-        }
-        let p = (1.0 - w) * r_sum * rho * entry.length
-            + w / years * entry.stat.train_weather[weather_index];
-        if rho * r_sum <= 0.0 {
-            // ρ_k=0（学習年にその天候の事故がない種別）なら W_w=0 で、予測は β によらず0になる。
-            // β の比較に影響しないので、逸脱度に入れない。
-            continue;
-        }
-        if !(p.is_finite() && p > 0.0) {
-            return None;
-        }
-        d += 2.0 * (y * (y / p).ln() - (y - p));
-    }
-    d.is_finite().then_some(d)
-}
-
-/// 天候の母数 β を、雨・霧・雪の逸脱度の合計が最小になる候補から選ぶ。
-fn fit_weather(
-    rows: &[Row],
-    lengths: &[f64],
-    entries: &[Vec<FitEntry>],
-    years: f64,
-    exponents: &[f64],
-) -> (f64, Vec<Value>) {
-    let mut candidates = Vec::with_capacity(exponents.len());
-    let mut best: Option<(f64, f64)> = None;
-    for &x in exponents {
-        let beta = 10_f64.powf(x);
-        let mut total = 0.0;
-        let mut valid = true;
-        for k in 0..rows.len() {
-            if lengths[k] <= 0.0 {
-                continue;
-            }
-            let r_sum = rows[k].r_sum();
-            for weather_index in 0..3 {
-                let rho = rows[k].rho_weighted(weather_index + 2);
-                let total_weather: f64 = entries[k]
-                    .iter()
-                    .map(|e| e.stat.train_weather[weather_index])
-                    .sum();
-                let with_validate: f64 = entries[k]
-                    .iter()
-                    .filter(|e| e.stat.validate_weather[weather_index] > 0.0)
-                    .map(|e| e.stat.train_weather[weather_index])
-                    .sum();
-                let zero_y_train = (total_weather - with_validate).max(0.0);
-                let Some(d) = weather_deviance(
-                    &entries[k],
-                    weather_index,
-                    zero_y_train,
-                    r_sum,
-                    rho,
-                    lengths[k],
-                    years,
-                    beta,
-                ) else {
-                    valid = false;
-                    break;
-                };
-                total += d;
-            }
-            if !valid {
-                break;
-            }
-        }
-        let deviance = valid.then_some(total);
-        candidates.push(json!({
-            "x": x,
-            "beta": beta,
-            "deviance": deviance,
-        }));
-        if let Some(d) = deviance
-            && best.is_none_or(|(_, bd)| d < bd)
-        {
-            best = Some((beta, d));
-        }
-    }
-    let beta = best.map_or(10_f64.powf(exponents[0]), |(b, _)| b);
-    (beta, candidates)
-}
-
 /// 辺の種別ごとの `FitEntry` を作る。
 fn edge_fit_entries(
     graph: &GraphParts,
@@ -1628,7 +1486,6 @@ pub fn fit_risk(
         }
         let weather_index = weather - 1;
         // 縮小の母数の対象は雨・霧・雪（天候コード3〜5）だけ。
-        let fit_weather = weather_index.checked_sub(2);
         let severity =
             10.0 * f64::from(input.accidents.deaths[i]) + f64::from(input.accidents.injuries[i]);
         let modes = input.accidents.modes[i];
@@ -1687,10 +1544,10 @@ pub fn fit_risk(
                         }
                         let entry = edge_fits[m].entry(target.target).or_default();
                         if train {
-                            entry.add(false, weight, fit_weather);
+                            entry.add(false, weight);
                         }
                         if validate {
-                            entry.add(true, weight, fit_weather);
+                            entry.add(true, weight);
                         }
                     }
                 }
@@ -1713,10 +1570,10 @@ pub fn fit_risk(
                         }
                         let entry = cluster_fits[m].entry(target.target).or_default();
                         if train {
-                            entry.add(false, weight, fit_weather);
+                            entry.add(false, weight);
                         }
                         if validate {
-                            entry.add(true, weight, fit_weather);
+                            entry.add(true, weight);
                         }
                     }
                 }
@@ -1730,8 +1587,6 @@ pub fn fit_risk(
         input.accidents.len()
     ));
 
-    let edge_x_grid = weather_grid(-10.0, 0.0);
-    let cluster_x_grid = weather_grid(-4.0, 4.0);
     let mut k_table = vec![CoefRecord::default(); TABLE_LEN];
     let mut j_table = vec![CoefRecord::default(); TABLE_LEN];
     let mut pooling_edges = Map::new();
@@ -1778,11 +1633,11 @@ pub fn fit_risk(
                 years,
             )
         };
-        let (beta, beta_candidates) = if let Some(inherit) = &config.inherit {
-            (*inherit.beta.get(mode), Vec::new())
-        } else {
-            fit_weather(&rows, &edge_length, &edge_entries[m], years, &edge_x_grid)
-        };
+        // jp-risk-2 does not fit a weather term. Retain inherited coefficients for round trips.
+        let beta = config
+            .inherit
+            .as_ref()
+            .map_or(0.0, |fit| *fit.beta.get(mode));
         betas[m] = beta;
 
         for (k, row) in rows.iter().enumerate() {
@@ -1826,7 +1681,7 @@ pub fn fit_risk(
             json!({
                 "kinds": kinds,
                 "beta": beta,
-                "beta_candidates": beta_candidates,
+                "beta_candidates": [],
             }),
         );
         pooling_edges.insert(
@@ -1866,17 +1721,10 @@ pub fn fit_risk(
                 years,
             )
         };
-        let (beta_cluster, beta_cluster_candidates) = if let Some(inherit) = &config.inherit {
-            (*inherit.beta_cluster.get(mode), Vec::new())
-        } else {
-            fit_weather(
-                &jrows,
-                &cluster_count,
-                &cluster_entries[m],
-                years,
-                &cluster_x_grid,
-            )
-        };
+        let beta_cluster = config
+            .inherit
+            .as_ref()
+            .map_or(0.0, |fit| *fit.beta_cluster.get(mode));
         betas_cluster[m] = beta_cluster;
 
         for (j, row) in jrows.iter().enumerate() {
@@ -1923,7 +1771,7 @@ pub fn fit_risk(
             json!({
                 "kinds": kinds,
                 "beta_cluster": beta_cluster,
-                "beta_cluster_candidates": beta_cluster_candidates,
+                "beta_cluster_candidates": [],
             }),
         );
         pooling_clusters.insert(
@@ -2056,8 +1904,13 @@ pub fn fit_risk(
         "length_share": if total_length > 0.0 { urban_length / total_length } else { 0.0 },
     });
 
+    let condition_model = json!({"walk": "all_scaled", "bike": "all_scaled", "car": "all_scaled"});
+    let weather_multiplier = json!({"rain": 1.0, "fog": 1.0, "snow": 1.0});
     let mut params = json!({
-        "rules_version": "jp-risk-1",
+        "rules_version": RISK_RULES_VERSION,
+        "condition_model": condition_model,
+        "weather_model": "none",
+        "weather_multiplier": weather_multiplier,
         "train_source_years": config.train_years,
         "years": config.train_years.len() as u32,
         "validate_year": config.validate_year,
@@ -2069,7 +1922,6 @@ pub fn fit_risk(
             "bike": betas_cluster[1],
             "car": betas_cluster[2],
         },
-        "weather_multiplier": {"rain": 2.0, "fog": 4.0, "snow": 4.0},
         "urban": urban_audit,
         "pooling": {"edges": pooling_edges, "clusters": pooling_clusters},
         "fit": {"edges": fit_edges, "clusters": fit_clusters},
@@ -2092,7 +1944,10 @@ pub fn fit_risk(
         .map_err(|e| format!("PARAMSを組み立てられません: {e}"))?;
 
     let mut audit = json!({
-        "rules_version": "jp-risk-1",
+        "rules_version": RISK_RULES_VERSION,
+        "condition_model": condition_model,
+        "weather_model": "none",
+        "weather_multiplier": weather_multiplier,
         "edgek": {
             "groups": edgek_by_group,
             "sidewalk": {"edges": sidewalk_edges, "length_m": sidewalk_length},

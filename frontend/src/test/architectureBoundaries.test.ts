@@ -250,7 +250,8 @@ describe("frontend architecture boundaries", () => {
     const violations: string[] = [];
     for (const fullPath of listNonGeneratedTypeScriptFiles()) {
       const code = stripComments(readFileSync(fullPath, "utf8"))
-        .replaceAll("事故確率ではなく", "");
+        .replaceAll("事故確率ではなく", "")
+        .replaceAll("事故確率ではありません", "");
       const rel = relative(SRC_ROOT, fullPath).replaceAll("\\", "/");
       for (const token of FORBIDDEN_UI_COPY_TOKENS) {
         if (code.includes(token)) {

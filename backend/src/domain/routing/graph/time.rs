@@ -15,7 +15,7 @@ use crate::domain::routing::graph::{
 };
 
 /// 手段ごとに同じ型の値を持つ組（`{"walk": .., "bike": .., "car": ..}`）。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PerMode<T> {
     pub walk: T,

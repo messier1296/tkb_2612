@@ -362,6 +362,9 @@ fn routing_test_topology(graph: &Graph, cluster_node: NodeId) -> Topology {
 
 fn routing_test_risk_params() -> RiskParams {
     RiskParams {
+        rules_version: "jp-risk-1".to_owned(),
+        condition_model: Default::default(),
+        weather_model: Default::default(),
         train_source_years: vec![2025],
         years: 1,
         c: 1.0,

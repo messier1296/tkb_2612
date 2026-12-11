@@ -43,6 +43,9 @@ use serde_json::json;
 
 fn base_params() -> RiskParams {
     RiskParams {
+        rules_version: "jp-risk-1".to_owned(),
+        condition_model: Default::default(),
+        weather_model: Default::default(),
         train_source_years: vec![2019, 2020, 2021, 2022],
         years: 2,
         c: 1.5,
@@ -1059,4 +1062,39 @@ fn expected_count_variant_parses_and_round_trips() {
         Some(RiskVariant::ExpectedCount)
     );
     assert_eq!(RiskVariant::ExpectedCount.as_str(), "expected-count");
+}
+
+#[test]
+fn all_scaled_rejects_incompatible_variants_for_the_selected_mode() {
+    use accident_route_backend::domain::routing::risk::ConditionModel;
+
+    let (graph, topo, edge, _) = original_line();
+    let mut model = empty_model(vec![0; graph.edge_count()], vec![0; topo.cluster_count()]);
+    model.params.condition_model.car = ConditionModel::AllScaled;
+    let snapshot = snapshot(&[]);
+    let index = accident_index(&[], graph.edge_count(), topo.cluster_count());
+    fill_k(&mut model, Mode::Car, 0, |_| coef(0.01, 8.0, 0.2, [0.2; 5]));
+    let view = |mode| {
+        RiskView::new(
+            &model,
+            &graph,
+            &topo,
+            &index,
+            &snapshot,
+            mode,
+            ConditionFilter::default(),
+        )
+    };
+    for variant in [RiskVariant::NoEmpiricalBayes, RiskVariant::EdgeSeverity] {
+        let error = view(Mode::Car).try_with_variant(variant).err().unwrap();
+        assert!(error.contains("all_scaled"));
+        assert!(error.contains(variant.as_str()));
+        assert!(view(Mode::Walk).try_with_variant(variant).is_ok());
+    }
+    let mut count = view(Mode::Car)
+        .try_with_variant(RiskVariant::ExpectedCount)
+        .unwrap();
+    let expected =
+        f64::from(model.params.years) * f64::from(graph.edge(edge).length_dm) / 10.0 * 0.1 * 0.5;
+    assert_relative_close(count.edge_risk(edge), expected, "expected count");
 }

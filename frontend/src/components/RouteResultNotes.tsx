@@ -8,8 +8,6 @@ type Props = {
 export const COMPARISON_NOTICE =
   "過去の事故に基づく参考指標です。事故に遭う確率や安全性を保証するものではありません。";
 
-const HEAVY_WEATHER = new Set(["雨", "霧", "雪"]);
-
 function choiceSentence(
   result: RouteResponse,
   safest: RouteCandidate | undefined,
@@ -73,7 +71,6 @@ export function RouteResultNotes({ result }: Props) {
   if (safest !== undefined && safest.id !== result.fastest_id) {
     rows.push({ label: SAFE_LABEL, route: safest });
   }
-  const { mode, weather } = result.effective_conditions;
 
   return (
     <section className="route-result-notes" aria-label="検索結果の説明">
@@ -122,19 +119,7 @@ export function RouteResultNotes({ result }: Props) {
           </tbody>
         </table>
         <h3 className="route-result-heading">推定リスクの求め方</h3>
-        <p>
-          過去の事故を、起きた道路や交差点ごとに数えています。件数には偶然の多い少ないがあるため、同じ種類の道路の平均を使ってならしています。死者や負傷者の多い事故ほど重く数えています。
-        </p>
-        {mode === "car" && (
-          <p>
-            生活道路は交通量が少ないぶん件数が少なく出るため、重く数えています。
-          </p>
-        )}
-        {HEAVY_WEATHER.has(weather) && (
-          <p>
-            雨・霧・雪を指定したときは、同じ天候で起きた事故をさらに重く数えています。
-          </p>
-        )}
+        <p>{result.risk_note}</p>
       </details>
     </section>
   );

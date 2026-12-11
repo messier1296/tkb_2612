@@ -28,7 +28,7 @@ use accident_route_backend::domain::routing::prep::attrs::GraphAttrs;
 use accident_route_backend::domain::routing::prep::odindex::build_odindex;
 use accident_route_backend::domain::routing::prep::topo::{TopologyConfig, build_topology};
 use accident_route_backend::domain::routing::risk::{
-    CoefRecord, RiskModel, RiskParams, TABLE_LEN, WeatherMultiplier,
+    CoefRecord, ConditionModel, RiskModel, RiskParams, TABLE_LEN, WeatherModel, WeatherMultiplier,
 };
 use accident_route_backend::domain::routing::search::alt::Landmarks;
 use accident_route_backend::domain::routing::topology::Topology;
@@ -62,6 +62,13 @@ impl Fixture {
 
 fn risk_params() -> RiskParams {
     RiskParams {
+        rules_version: "jp-risk-2".to_owned(),
+        condition_model: PerMode {
+            walk: ConditionModel::AllScaled,
+            bike: ConditionModel::Standard,
+            car: ConditionModel::AllScaled,
+        },
+        weather_model: WeatherModel::None,
         train_source_years: vec![2019, 2020, 2021, 2022],
         years: 4,
         c: 1.5,
@@ -78,9 +85,9 @@ fn risk_params() -> RiskParams {
             car: 0.3,
         },
         weather_multiplier: WeatherMultiplier {
-            rain: 2.0,
-            fog: 4.0,
-            snow: 4.0,
+            rain: 1.0,
+            fog: 1.0,
+            snow: 1.0,
         },
         urban: json!({ "cell_e7": 50_000 }),
         pooling: json!({ "method": "none" }),
@@ -391,6 +398,19 @@ fn package_writes_eleven_read_only_files_and_a_schema_3_release_id() {
     );
     // risk の主要部分だけを写し、fit・pooling・urban は写さない。
     let risk = &metadata["routing"]["risk"];
+    assert_eq!(risk["rules_version"], "jp-risk-2");
+    assert_eq!(
+        risk["condition_model"],
+        json!({"walk": "all_scaled", "bike": "standard", "car": "all_scaled"})
+    );
+    assert_eq!(risk["weather_model"], "none");
+    assert_eq!(
+        risk["weather_multiplier"],
+        json!({"rain": 1.0, "fog": 1.0, "snow": 1.0})
+    );
+    let engine = accident_route_backend::data::load_engine(&summary.release_dir).unwrap();
+    assert_eq!(engine.dataset().dataset_id, summary.dataset_id);
+    assert_eq!(engine.dataset().release_id, summary.release_id);
     assert_eq!(risk["years"], 4);
     assert_eq!(risk["c"], 1.5);
     assert_eq!(risk["inherited_from"], "risk-fit2019-2022");
